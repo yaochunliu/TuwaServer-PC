@@ -57,7 +57,7 @@ import com.tuwa.pc.server.TuwaHttpServer;
  */
 public class MainApp extends Application {
 
-    public static final String VERSION = "2.14.1";
+    public static final String VERSION = "2.14.2";
 
     private File dataDir;
     private File booksDir;
@@ -644,8 +644,12 @@ public class MainApp extends Application {
         // （PC 自己发给本机绑定 IP 的查询不走防火墙，所以日志里只有本机流量）
         String fwErr = WinNet.ensureFirewallRules(p.getHotspotIp());
         log(fwErr == null
-                ? "防火墙：已放行入站 UDP 53 / TCP 80，并已阻断官方服务器 IP 的公网 80 直连（防真实服务器抢先应答）"
+                ? "防火墙：已放行入站 UDP 53 / TCP 80，并已阻断官方服务器 IP 回包（防真实服务器抢先应答）"
                 : "[警告] " + fwErr);
+        int preblocked = WinNet.getLastPreblockedCount();
+        if (preblocked > 0) {
+            log("防火墙：已按官方域名解析预建 " + preblocked + " 条 IP 阻断规则（学习机连不上官方服务器）");
+        }
         if (WinNet.lastError != null && !WinNet.lastError.isEmpty()) {
             log("[警告] " + WinNet.lastError);
             WinNet.lastError = "";

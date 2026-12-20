@@ -154,9 +154,11 @@ public final class WinNet {
             // 找不到网卡名时仅记警告；最小帧长修复与按 IP 阻断仍可独立生效
             lastError = "未找到热点网卡 " + hotspotIp + "，跳过按网卡匹配的公网 80 阻断规则";
         }
-        // 【v2.12.1】ICS/NAT 会把热点网卡的包从物理网卡发出，按“接口”匹配可能漏掉，
-        // 真实 SYN-ACK 到达设备后打掉伪造连接。再按“热点网段源 IP”补一条阻断，
-        // 只匹配 192.168.137.x，不影响本机自身上网（本机源 IP 不在该网段）。
+        // 【v2.12.1】按"热点网段源 IP"补一条出站阻断。
+        // 【v2.14.2】注意：ICS/NAT 转发时源地址会被改写成 PC 的物理 IP，
+        // 这条按源网段匹配的出站规则实际上命中不了，仅作兜底保留。
+        // 真正生效的是下面的"入站阻断"——真实服务器的 SYN-ACK 是入站到热点网卡的，
+        // 目的地址还是学习机的 192.168.137.x，入站规则能稳定命中。
         if (hotspotIp != null && !hotspotIp.isEmpty()) {
             int dot = hotspotIp.lastIndexOf('.');
             String subnet = dot > 0 ? hotspotIp.substring(0, dot) + ".0/255.255.255.0" : null;
@@ -167,19 +169,20 @@ public final class WinNet {
                 if (lastExitCode != 0) {
                     lastError = "热点网段出站 80 阻断规则添加失败: " + lastOutput;
                 }
-                // 【v2.14.1】记录热点网段，后续按目标 IP 建的阻断规则也要带上它，
+                // 记录热点网段，后续按目标 IP 建的阻断规则也要带上它，
                 // 这样只拦学习机流量，PC 自身的云端同步/官方接口访问不受影响。
                 setHotspotSubnet(subnet);
             }
         }
-        // 【v2.14.1】按目标 IP 精确阻断官方服务器。
-        // 按接口匹配对 ICS/NAT 转发的包无效（包实际从物理网卡出去），
-        // 只按源网段匹配又会把 PC 自身访问官方服务器（云端同步）一起拦掉。
-        // 所以这里按「热点网段源 IP + 目标 IP + 远程端口 80」组合匹配：
-        // 只拦学习机发往官方服务器的流量，PC 自身不受影响，真实 SYN-ACK 也不会再到达学习机。
+        // 【v2.14.2】预建官方服务器 IP 的入站阻断规则。
+        // 关键：必须在 DnsHijack 启动之前全部建好。学习机第一次连接时规则就得存在，
+        // 否则真实服务器的 SYN-ACK 会抢先到达，把连接带到官方服务器。
+        // 静态列表 + 运行时解析官方域名（CDN 会轮换 IP），两者合并覆盖。
         for (String ip : OFFICIAL_SERVER_IPS) {
             ensureBlockIpRule(ip);
         }
+        int preblocked = preblockOfficialIps();
+        lastPreblockedCount = preblocked;
         if (c1 != 0 || c2 != 0) {
             return "netsh 防火墙规则添加失败（退出码 " + c1 + "/" + c2 + "），请手动放行 UDP 53 和 TCP 80 入站";
         }
@@ -193,9 +196,32 @@ public final class WinNet {
      * 这里按"远程 IP + 远程端口 80"精确阻断它们。</p>
      */
     private static final String[] OFFICIAL_SERVER_IPS = {
-            "39.107.79.193",    // prod.study.tuwa.st / prod.app.tuwa.st
+            "39.107.79.193",    // prod.app.tuwa.starot.com
             "120.232.129.89",   // yunstudy.koo6.cn 登录服
-            "47.98.116.42",     // p.s3.tuwa.starot.com 文件服
+            "47.98.116.42",     // p.s3.tuwa.starot.com（旧）
+            "101.67.62.109",    // p.s3.tuwa.starot.com（当前）
+            "54.222.100.48",    // t.s3.tuwa.starot.com 音频
+            "54.222.114.53",
+            "54.222.114.65",
+            "54.222.116.41",
+            "54.222.48.17",
+            "54.222.49.17",
+            "54.222.50.15",
+            "54.222.51.57",
+    };
+
+    /**
+     * 【v2.14.2】官方域名。启动时解析这些域名拿到当前 IP 并预建阻断规则——
+     * 官方 IP 会变（CDN 轮换），静态列表一定会过期。
+     * 必须在 DnsHijack 启动<b>之前</b>完成，否则学习机第一次连接时规则还没建好，
+     * 真实服务器照样会抢答（动态补规则永远晚一步）。
+     */
+    private static final String[] OFFICIAL_SERVER_DOMAINS = {
+            "prod.study.tuwa.starot.com",
+            "prod.app.tuwa.starot.com",
+            "yunstudy.koo6.cn",
+            "p.s3.tuwa.starot.com",
+            "t.s3.tuwa.starot.com",
     };
 
     /** 已建过阻断规则的 IP（避免重复调用 netsh）。 */
@@ -205,20 +231,26 @@ public final class WinNet {
     /** 热点网段（形如 192.168.137.0/24），用于把阻断规则限定在学习机流量上。 */
     private static volatile String hotspotSubnet = null;
 
+    /** 【v2.14.2】本次启动通过域名解析预建了多少条阻断规则（供日志展示）。 */
+    private static volatile int lastPreblockedCount = 0;
+
+    /** 取本次启动预建的阻断规则数量。 */
+    public static int getLastPreblockedCount() { return lastPreblockedCount; }
+
     /**
-     * 【v2.14.1】为某个目标 IP 创建"出站 TCP 80 阻断"规则。
+     * 【v2.14.2】为某个目标 IP 创建"入站 TCP 80 阻断"规则。
      *
-     * <p>官方服务器 IP 可能变化，静态列表不够用。DnsHijack 在网卡层看到学习机
-     * 连哪个公网 IP 就会打印出来，调用方据此动态补规则。</p>
+     * <p><b>为什么必须是入站而不是出站</b>：Windows 移动热点的 ICS 转发走内核态 NAT，
+     * 学习机（192.168.137.x）发出的包在被转发到物理网卡时源地址会被改写成 PC 的物理 IP，
+     * 因此任何按「源网段」匹配的<b>出站</b>规则都命中不了——规则存在却形同虚设。
+     * 而真实服务器的 SYN-ACK 回包是<b>入站</b>到热点虚拟网卡的，此时目的地址仍是
+     * 学习机的 192.168.137.x，源地址是官方服务器 IP，入站规则可以稳定命中。</p>
      *
-     * <p><b>为什么必须同时限定源网段</b>：云端同步功能需要 PC 自己直连官方服务器，
-     * 若只按 {@code remoteip=} 匹配，PC 自身的下载/登录也会被拦掉。
-     * 加上 {@code localip=热点网段} 后，只拦学习机（192.168.137.x）发往官方服务器的 80 流量，
-     * PC 自身源 IP 不在该网段，不受影响。</p>
+     * <p>拦掉入站 SYN-ACK 后，学习机只收到网卡层伪造的那个 SYN-ACK，
+     * 就不会再被真实服务器"抢答"把连接带到官方服务器。</p>
      *
-     * <p>抓包侧已验证：DnsHijack 在热点虚拟网卡上看到的源 IP 就是学习机的原始地址
-     * （192.168.137.x），Windows 移动热点的 ICS 在把流量转发到物理网卡时才做 NAT，
-     * 因此出热点网卡时 localip 仍是热点网段地址，规则能够命中。</p>
+     * <p>限定 {@code localip=热点网段} 保证只影响学习机；PC 自身从官方服务器收到的
+     * 包目的地址是 PC 自己的物理 IP，不在该网段，云端同步不受影响。</p>
      *
      * @return true 表示规则已存在或创建成功
      */
@@ -231,16 +263,16 @@ public final class WinNet {
                 "name=TuwaServer-ProxyBlockIP-" + ip);
         String subnet = hotspotSubnet;
         if (subnet != null && !subnet.isEmpty()) {
-            // 精确版：只拦学习机 → 官方 IP 的 80 流量，PC 自身上网不受影响
+            // 入站阻断：官方服务器 → 学习机 的 80 端口回包
             runCapture("netsh", "advfirewall", "firewall", "add", "rule",
                     "name=TuwaServer-ProxyBlockIP-" + ip,
-                    "dir=out", "action=block", "protocol=TCP", "remoteport=80",
+                    "dir=in", "action=block", "protocol=TCP", "remoteport=80",
                     "localip=" + subnet, "remoteip=" + ip);
         } else {
-            // 兜底：拿不到热点网段时只按目标 IP 匹配
+            // 兜底：拿不到热点网段时只按来源 IP 匹配
             runCapture("netsh", "advfirewall", "firewall", "add", "rule",
                     "name=TuwaServer-ProxyBlockIP-" + ip,
-                    "dir=out", "action=block", "protocol=TCP", "remoteport=80",
+                    "dir=in", "action=block", "protocol=TCP", "remoteport=80",
                     "remoteip=" + ip);
         }
         if (lastExitCode != 0) {
@@ -253,6 +285,40 @@ public final class WinNet {
     /** 记录热点网段，供后续阻断规则限定源地址使用。 */
     public static void setHotspotSubnet(String subnet) {
         hotspotSubnet = subnet;
+    }
+
+    /**
+     * 【v2.14.2】解析官方域名，把当前 IP 全部预建入站阻断规则。
+     *
+     * <p>官方服务器用 CDN，IP 会轮换，静态列表必然过期。这里在每次启动时解析一遍
+     * 官方域名，把拿到的 IP 全部建规则，保证学习机第一次连接时规则就已经存在。</p>
+     *
+     * <p>解析走<b>真实上游</b>：本机的 127.0.0.1:53 是自己的劫持 DNS，会把官方域名
+     * 答成热点 IP，解析不出真实地址。所以直接用系统默认解析器，并过滤掉热点/私网地址。</p>
+     *
+     * @return 实际预建了规则的 IP 数量
+     */
+    public static int preblockOfficialIps() {
+        if (!isWindows()) return 0;
+        int n = 0;
+        for (String domain : OFFICIAL_SERVER_DOMAINS) {
+            try {
+                java.net.InetAddress[] addrs = java.net.InetAddress.getAllByName(domain);
+                for (java.net.InetAddress a : addrs) {
+                    String ip = a.getHostAddress();
+                    // 过滤掉被劫持成热点 IP 的情况，以及一切私网/回环地址
+                    if (ip == null) continue;
+                    if (ip.startsWith("192.168.137.")) continue;
+                    if (!ip.matches("\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}")) continue;
+                    if (ip.startsWith("10.") || ip.startsWith("127.")
+                            || ip.startsWith("192.168.") || ip.startsWith("169.254.")) continue;
+                    if (ensureBlockIpRule(ip)) n++;
+                }
+            } catch (Exception ignored) {
+                // 解析失败不影响静态列表
+            }
+        }
+        return n;
     }
 
     /** 移除防火墙规则（停止服务时清理，忽略错误）。 */

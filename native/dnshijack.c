@@ -340,6 +340,66 @@ static void tcp_release(TcpConn *c) {
     memset(c, 0, sizeof(*c));
 }
 
+/* 【v2.14.2】向真实服务器发 RST，掐断它的半开连接。
+ *
+ * 背景：学习机的 SYN 会被 ICS 转发到公网，真实服务器回一个 SYN-ACK；
+ *       同时网卡层也在伪造一个 SYN-ACK。两者竞争，谁先到学习机就由谁接管。
+ *       Windows 移动热点的 ICS 转发走内核态 NAT，出站防火墙规则对源地址
+ *       已被改写的转发流量命中不了，靠防火墙并不稳妥。
+ *
+ * 做法：伪造一个源 IP = 学习机、目标 = 真实服务器的 RST 包。
+ *       真实服务器收到 RST 立即关闭半开连接，来不及回 SYN-ACK，
+ *       学习机就只会收到网卡层伪造的那一个。
+ *       RST 的 seq 取学习机的当前序号（cli_seq-1，即刚发出的 SYN 的序号），
+ *       ack 字段对 RST 无意义（RFC 793：RST 段不校验 ack）。
+ */
+static void send_rst_to_server(pcap_t *h, const u_char *cli_ip, uint16_t cli_port,
+                               const u_char *srv_ip, uint16_t srv_port,
+                               const u_char *cli_mac, const u_char *gw_mac,
+                               uint32_t seq) {
+    u_char out[1600];
+    u_char *oip, *otcp;
+    uint16_t total, cs, tcs;
+    int out_len;
+
+    if (!h) return;
+    memset(out, 0, sizeof(out));
+    memcpy(out,     gw_mac, 6);   /* dst MAC = 网关（RST 由学习机发出，经网关转发） */
+    memcpy(out + 6, cli_mac, 6);  /* src MAC = 学习机 */
+    out[12] = 0x08; out[13] = 0x00;
+
+    oip = out + 14;
+    total = (uint16_t)(20 + 20);
+    oip[0] = 0x45; oip[1] = 0;
+    oip[2] = (total >> 8) & 0xFF; oip[3] = total & 0xFF;
+    oip[4] = 0x12; oip[5] = 0x34;
+    oip[6] = 0x40; oip[7] = 0;
+    oip[8] = 64; oip[9] = 6;
+    oip[10] = 0; oip[11] = 0;
+    memcpy(oip + 12, cli_ip, 4);  /* 源 IP = 学习机（冒充） */
+    memcpy(oip + 16, srv_ip, 4);  /* 目的 IP = 真实服务器 */
+    cs = ip_checksum(oip, 20);
+    oip[10] = (cs >> 8) & 0xFF; oip[11] = cs & 0xFF;
+
+    otcp = out + 34;
+    otcp[0] = (cli_port >> 8) & 0xFF; otcp[1] = cli_port & 0xFF;
+    otcp[2] = (srv_port >> 8) & 0xFF; otcp[3] = srv_port & 0xFF;
+    otcp[4] = (seq >> 24) & 0xFF; otcp[5] = (seq >> 16) & 0xFF;
+    otcp[6] = (seq >> 8) & 0xFF;  otcp[7] = seq & 0xFF;
+    otcp[8] = 0; otcp[9] = 0; otcp[10] = 0; otcp[11] = 0;
+    otcp[12] = 0x50;              /* data offset = 5 */
+    otcp[13] = 0x04;              /* RST */
+    otcp[14] = 0; otcp[15] = 0;
+    otcp[16] = 0; otcp[17] = 0;
+    otcp[18] = 0; otcp[19] = 0;
+    tcs = tcp_checksum(cli_ip, srv_ip, otcp, 20);
+    otcp[16] = (tcs >> 8) & 0xFF; otcp[17] = tcs & 0xFF;
+
+    out_len = 54;
+    if (out_len < 60) out_len = 60;
+    p_sendpacket(h, out, out_len);
+}
+
 static TcpConn *tcp_new(void) {
     int i;
     DWORD now = GetTickCount();
@@ -498,6 +558,8 @@ static void handle_tcp(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char *pkt) {
             send_tcp_pkt(h, c, 0x12, NULL, 0);   /* SYN-ACK, seq=Y */
             c->srv_seq = saved;
         }
+        /* 【v2.14.2】真实服务器的抢答由 handle_tcp_inbound 拦截：
+           抓到它发来的 SYN-ACK 就回 RST 掐断，学习机只认我们伪造的那条。 */
         if (!g_quiet)
             printf("[TCP代理] %d.%d.%d.%d → %d.%d.%d.%d:80  已应答SYN-ACK，接管到本地\n",
                    ip[12], ip[13], ip[14], ip[15], ip[16], ip[17], ip[18], ip[19]);
@@ -580,8 +642,78 @@ static void handle_tcp(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char *pkt) {
     LeaveCriticalSection(&g_tcp_cs);
 }
 
-/* 把待发数据追加到 pending（必要时压缩已发部分） */
-static int pending_append(TcpConn *c, const u_char *data, int len) {
+/* 【v2.14.2】处理真实服务器发来的包（入站到热点网卡）。
+ *
+ * 学习机的 SYN 被 ICS 转发到公网后，真实服务器会回 SYN-ACK。这个 SYN-ACK
+ * 沿着物理网卡 → ICS 反向 NAT → 热点虚拟网卡回到学习机，与网卡层伪造的
+ * SYN-ACK 抢答。谁先到学习机就由谁接管连接。
+ *
+ * 这里在抓到真实服务器的 SYN-ACK 时立刻回一个 RST：真实服务器收到 RST
+ * 就会放弃这条连接（连接已建立，RST 必定被接受），同时学习机也会作废
+ * 真实服务器那条，只保留网卡层伪造的那条。
+ *
+ * 注意：源/目的 MAC 取自抓到的帧 —— 该帧是服务器 → 学习机，
+ * 所以 eth+6（源 MAC）是服务器侧，eth（目的 MAC）是学习机侧。
+ */
+static void handle_tcp_inbound(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char *pkt) {
+    const u_char *eth, *ip, *tcp;
+    uint16_t sport, dport;
+    uint8_t flags;
+    uint32_t pack;
+    int ipihl, tcpdoff, plen, has_syn, has_ack, has_rst, has_fin;
+
+    if (hdr->caplen < 14 + 20) return;
+    eth = pkt;
+    if (((eth[12] << 8) | eth[13]) != 0x0800) return;
+    ip = pkt + 14;
+    ipihl = (ip[0] & 0x0F) * 4;
+    if (ipihl < 20 || ip[9] != 6) return;
+    /* 目的必须是学习机（热点网段），源必须是公网 */
+    {
+        uint32_t dst_net3 = ((uint32_t)ip[16] << 16) | ((uint32_t)ip[17] << 8) | ip[18];
+        if (dst_net3 != g_hotspot_net3) return;
+    }
+    if (!is_public_ip(ip + 12)) return;
+
+    tcp = ip + ipihl;
+    if (ipihl + 20 > (int)hdr->caplen - 14) return;
+    tcpdoff = (tcp[12] >> 4) * 4;
+    if (tcpdoff < 20) return;
+
+    sport = (uint16_t)((tcp[0] << 8) | tcp[1]);
+    dport = (uint16_t)((tcp[2] << 8) | tcp[3]);
+    if (sport != 80) return;               /* 只关心服务器 80 端口的回包 */
+
+    flags = tcp[13];
+    has_syn = flags & 0x02; has_ack = flags & 0x10;
+    has_rst = flags & 0x04; has_fin = flags & 0x01;
+    if (has_rst || has_fin) return;        /* RST/FIN 不用管 */
+    pack = (uint32_t)((tcp[8] << 24) | (tcp[9] << 16) | (tcp[10] << 8) | tcp[11]);
+
+    /* 真实服务器的 SYN-ACK：回 RST 掐断它 */
+    if (has_syn && has_ack) {
+        /* RST 冒充学习机发给服务器：seq 取服务器 ISN+1（ACK 字段里的值） */
+        u_char fake_cli_ip[4], fake_cli_mac[6], fake_gw_mac[6];
+        memcpy(fake_cli_ip, ip + 16, 4);     /* 学习机 IP */
+        memcpy(fake_cli_mac, eth, 6);        /* 学习机 MAC（帧目的 MAC） */
+        memcpy(fake_gw_mac, eth + 6, 6);     /* 服务器侧 MAC（帧源 MAC） */
+        send_rst_to_server(h, fake_cli_ip, dport, ip + 12, sport,
+                           fake_cli_mac, fake_gw_mac, pack);
+        if (!g_quiet) {
+            printf("[TCP代理] 拦截到真实服务器 SYN-ACK %d.%d.%d.%d:%d → 已回RST掐断该连接\n",
+                   ip[12], ip[13], ip[14], ip[15], sport);
+            fflush(stdout);
+        }
+    } else if (!g_quiet && (has_ack || has_syn)) {
+        /* 诊断：抓到了官方服务器方向的其他包，说明入站路径是通的 */
+        printf("[TCP代理] 抓到官方服务器方向报文 %d.%d.%d.%d:%d flags=0x%02x\n",
+               ip[12], ip[13], ip[14], ip[15], sport, flags);
+        fflush(stdout);
+    }
+    (void)plen;
+}
+
+/* 把待发数据追加到 pending（必要时压缩已发部分） */static int pending_append(TcpConn *c, const u_char *data, int len) {
     if (c->pending_off > 0) {
         int remain = c->pending_len - c->pending_off;
         if (remain > 0) memmove(c->pending, c->pending + c->pending_off, (size_t)remain);
@@ -843,7 +975,10 @@ static int process_dns(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char *pkt) {
 /* ---------------- 处理一个包 ---------------- */
 static void process_packet(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char *pkt) {
     if (hdr->caplen < 14) return;
-    if (g_tcp_enabled) handle_tcp(h, hdr, pkt);   /* v2.7: 先尝试 TCP 透明代理 */
+    if (g_tcp_enabled) {
+        handle_tcp(h, hdr, pkt);              /* v2.7: 先尝试 TCP 透明代理 */
+        handle_tcp_inbound(h, hdr, pkt);      /* v2.14.2: 拦截真实服务器的 SYN-ACK 并回 RST */
+    }
     process_dns(h, hdr, pkt);
 }
 

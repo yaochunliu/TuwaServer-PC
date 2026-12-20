@@ -102,14 +102,16 @@ public final class DnsHijackManager {
                                 tcpTargetSink.accept(m.group(1) + ":" + m.group(2));
                             }
                         }
-                        // 【v2.14.1】学习机连向哪个公网 IP，就为哪个 IP 补一条出站 80 阻断规则。
+                        // 【v2.14.1】学习机连向哪个公网 IP，就为哪个 IP 补一条入站阻断规则。
                         // 真实服务器若同时应答，会与网卡层伪造的 SYN-ACK 竞争，
                         // 抢先到达的那个 SYN-ACK 会把学习机的连接带到官方服务器去。
+                        // 注意：这是"事后补规则"，只能对后续连接生效；
+                        // 第一次连接必须靠启动时预建的规则兜住（见 WinNet.preblockOfficialIps）。
                         Matcher tm = TCP_TARGET_LINE.matcher(out);
                         if (tm.find() && "80".equals(tm.group(2))) {
                             String targetIp = tm.group(1);
                             if (WinNet.ensureBlockIpRule(targetIp)) {
-                                logSink.accept("[DnsHijack] 已阻断学习机直连官方服务器 " + targetIp + ":80");
+                                logSink.accept("[DnsHijack] 已阻断官方服务器回包 " + targetIp + ":80（后续连接生效）");
                             }
                         }
                     }
