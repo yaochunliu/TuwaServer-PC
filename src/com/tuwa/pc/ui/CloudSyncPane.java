@@ -15,6 +15,8 @@ import javafx.scene.Node;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
+import javafx.scene.control.CheckBox;
+import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.SelectionMode;
 import javafx.scene.control.TableColumn;
@@ -63,6 +65,9 @@ public class CloudSyncPane {
     private final Button syncSelBtn = new Button("同步选中");
     private final Button exportBtn = new Button("导出资源包");
     private final Button importBtn = new Button("导入资源包");
+    private final CheckBox pushAfterChk = new CheckBox("下载后推送到设备");
+    private final ComboBox<String> deviceCombo = new ComboBox<>();
+    private final Button refreshDeviceBtn = new Button("刷新设备");
     private final Label loginStatus = new Label("未登录");
     private final Label progressLabel = new Label("");
     private final TextArea statusArea = new TextArea();
@@ -86,6 +91,7 @@ public class CloudSyncPane {
             String rid = p.getString("cloudRid", "");
             if (!rid.isEmpty()) ridField.setText(rid);
         }
+        refreshDevices();
     }
 
     public Node getNode() {
@@ -139,6 +145,14 @@ public class CloudSyncPane {
         syncSelBtn.setOnAction(e -> onSync(true));
         syncBar.getChildren().addAll(syncAllBtn, syncSelBtn, progressLabel);
 
+        // 【v2.11】下载后直接推送到学习机：把"云端下载"和"传书"串成一步
+        deviceCombo.setEditable(true);
+        deviceCombo.setPrefWidth(220);
+        refreshDeviceBtn.setOnAction(e -> refreshDevices());
+        HBox pushBar = new HBox(8);
+        pushBar.getChildren().addAll(pushAfterChk, new Label("目标设备 SN:"),
+                deviceCombo, refreshDeviceBtn);
+
         // 【v2.3】资源包导出/导入：服务器关闭后可打包分享/接收本地资源
         HBox packBar = new HBox(8);
         exportBtn.setOnAction(e -> onExport());
@@ -156,7 +170,7 @@ public class CloudSyncPane {
                 + "学习机请求的 /book/v1/{官方文件名} 即可命中。token 仅保存在本机 config.json。");
         tip.setStyle("-fx-text-fill: #666;");
 
-        box.getChildren().addAll(loginBar, ridBar, bookTable, syncBar, packBar, statusArea, tip);
+        box.getChildren().addAll(loginBar, ridBar, bookTable, syncBar, pushBar, packBar, statusArea, tip);
         return box;
     }
 
@@ -351,6 +365,37 @@ public class CloudSyncPane {
         }
     }
 
+    /** 【v2.11】刷新可选的目标设备 SN：已连接设备 + 设置里的默认 SN。 */
+    private void refreshDevices() {
+        List<String> sns = new ArrayList<>();
+        Database db = Database.get();
+        if (db != null) {
+            for (String sn : db.getAllDeviceSns()) {
+                if (sn != null && !sn.trim().isEmpty() && !sns.contains(sn)) sns.add(sn);
+            }
+        }
+        String saved = Prefs.get().getDeviceSn();
+        if (saved != null && !saved.trim().isEmpty() && !sns.contains(saved)) sns.add(saved);
+        String cur = deviceCombo.getValue();
+        deviceCombo.setItems(FXCollections.observableArrayList(sns));
+        if (cur != null && sns.contains(cur)) deviceCombo.setValue(cur);
+        else if (!sns.isEmpty()) deviceCombo.setValue(sns.get(0));
+    }
+
+    /** 【v2.11】把刚下载（或已存在）的书推送到指定设备并写通知。 */
+    private boolean pushLocalBook(String sn, String fileName, String displayName) {
+        if (sn == null || sn.trim().isEmpty()) return false;
+        Database db = Database.get();
+        if (db == null) return false;
+        Book b = db.getBookByFileName(fileName);
+        if (b == null || b.bookId <= 0) return false;
+        db.markPushed(sn, b.bookId, b.pushId);
+        db.addNotification("新书推送",
+                "《" + displayName + "》已推送到学习机，可在待下载列表中查看。",
+                1, sn, b.pushId);
+        return true;
+    }
+
     private void onSync(boolean selectedOnly) {
         if (!api.isLoggedIn()) { warn("请先登录"); return; }
         List<BookRow> target;
@@ -361,11 +406,17 @@ public class CloudSyncPane {
             target = new java.util.ArrayList<>(rows);
         }
         if (target.isEmpty()) { warn("资源目录为空，请先拉取"); return; }
+        String rawSn = deviceCombo.getValue();
+        final String pushSn = rawSn == null ? "" : rawSn.trim();
+        if (pushAfterChk.isSelected() && pushSn.isEmpty()) {
+            warn("请填写或选择目标设备 SN，或取消勾选“下载后推送到设备”");
+            return;
+        }
 
         setBusy(syncAllBtn, true);
         setBusy(syncSelBtn, true);
         startDaemon(() -> {
-            int okCount = 0, failCount = 0, skipCount = 0;
+            int okCount = 0, failCount = 0, skipCount = 0, pushCount = 0;
             for (BookRow row : target) {
                 TuwaApiClient.CloudBook b = row.book;
                 String fn = b.fileName();
@@ -379,6 +430,7 @@ public class CloudSyncPane {
                 if (dest.exists() && dest.length() > 0 && (b.size <= 0 || dest.length() == b.size)) {
                     appendStatus("跳过已存在: " + fn);
                     saveBookToDb(b, dest, null);
+                    if (pushAfterChk.isSelected() && pushLocalBook(pushSn, fn, b.name)) pushCount++;
                     skipCount++;
                     continue;
                 }
@@ -389,6 +441,7 @@ public class CloudSyncPane {
                 if (r.ok && dest.exists() && dest.length() > 0) {
                     saveBookToDb(b, dest, r);
                     appendStatus("下载完成: " + fn + " (" + formatSize(dest.length()) + ")");
+                    if (pushAfterChk.isSelected() && pushLocalBook(pushSn, fn, b.name)) pushCount++;
                     okCount++;
                 } else {
                     appendStatus("下载失败: " + fn);
@@ -396,12 +449,13 @@ public class CloudSyncPane {
                     failCount++;
                 }
             }
-            final int o = okCount, f = failCount, s = skipCount;
+            final int o = okCount, f = failCount, s = skipCount, p = pushCount;
             Platform.runLater(() -> {
                 setBusy(syncAllBtn, false);
                 setBusy(syncSelBtn, false);
                 progressLabel.setText("");
-                appendStatus("=== 同步完成：成功 " + o + "，跳过 " + s + "，失败 " + f + " ===");
+                appendStatus("=== 同步完成：成功 " + o + "，跳过 " + s + "，失败 " + f
+                        + (pushAfterChk.isSelected() ? "，推送 " + p : "") + " ===");
                 for (BookRow row : rows) row.refreshLocal(booksDir);
                 bookTable.refresh();
                 refreshBooks.run();

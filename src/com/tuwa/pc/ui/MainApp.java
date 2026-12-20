@@ -56,7 +56,7 @@ import com.tuwa.pc.server.TuwaHttpServer;
  */
 public class MainApp extends Application {
 
-    public static final String VERSION = "2.10.2";
+    public static final String VERSION = "2.11";
 
     private File dataDir;
     private File booksDir;
@@ -149,6 +149,7 @@ public class MainApp extends Application {
         tabs.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
 
         Tab bookTab = new Tab("书目管理", buildBookPane(stage));
+        Tab transferTab = new Tab("传电子书", new TransferPane(stage, booksDir, this::log, this::refreshBooks).getNode());
         Tab cloudTab = new Tab("云端同步", new CloudSyncPane(booksDir, this::log, this::refreshBooks).getNode());
         Tab addTab = new Tab("生成书籍", buildGeneratePane());
         devicePane = new DevicePane(this::log);
@@ -156,7 +157,7 @@ public class MainApp extends Application {
         Tab logTab = new Tab("日志", buildLogPane());
         Tab setTab = new Tab("设置", buildSettingsPane());
 
-        tabs.getTabs().addAll(bookTab, cloudTab, addTab, devTab, logTab, setTab);
+        tabs.getTabs().addAll(bookTab, transferTab, cloudTab, addTab, devTab, logTab, setTab);
         root.setCenter(tabs);
 
         Scene scene = new Scene(root, 900, 620);
@@ -304,6 +305,10 @@ public class MainApp extends Application {
                 b.fileExt = f.getName().contains(".") ? f.getName().substring(f.getName().lastIndexOf('.') + 1) : "hd";
                 b.pushId = db.nextPushId();
                 b.bookId = (int) (Math.abs(f.getName().hashCode()) % 90000);
+                b.categoryId = 6;
+                b.category = "电子书";
+                b.l1CategoryId = 6;
+                b.l1CategoryName = "电子书";
                 b.md5 = md5Hex(f);
                 b.count = 1;
                 b.updateTime = System.currentTimeMillis() / 1000;
@@ -778,7 +783,7 @@ public class MainApp extends Application {
         log("=== 服务已启动 ===");
         log("HTTP: 0.0.0.0:" + httpPort);
         if (dnsOk) {
-            log("版本: v" + VERSION + "（DNS 劫持 + TCP 透明代理最小帧长修复 + 资源解析/墨水屏预览/编辑 + 删除上报修复）");
+            log("版本: v" + VERSION + "（DNS 劫持 + TCP 透明代理 + 一键传电子书 + 云端下载后推送 + 资源解析/墨水屏预览/编辑）");
             log("DNS 模式: " + (universal ? "万能劫持（所有域名 → " + p.getHotspotIp() + "）" : "白名单劫持（仅途蛙/NTP 域名）"));
             log("DNS:  " + dnsServer.bindAddresses() + " （UDP）");
             log("DNS:  " + dnsServer.tcpBindAddresses() + " （TCP）");
