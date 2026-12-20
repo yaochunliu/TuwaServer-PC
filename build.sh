@@ -1,0 +1,347 @@
+#!/bin/bash
+# 途蛙本地服务器 PC 版 —— 构建脚本
+# 产出：dist/TuwaServer/ 目录（含 exe 启动器 + 内置 JRE + 应用 jar）
+set -e
+
+APP_VERSION="2.10.2"   # 每次发版必须递增，与 MainApp.VERSION 保持一致
+
+cd "$(dirname "$0")"
+ROOT=$(pwd)
+
+# 路径可通过环境变量覆盖，便于在不同机器上构建
+JFX="${JFX:-}"
+JRE_WIN="${JRE_WIN:-}"
+MINGW_CC="${MINGW_CC:-x86_64-w64-mingw32-gcc}"
+
+# Windows（Git Bash / MSYS2）与 Linux 的路径分隔符不同
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) CP_SEP=";" ;;
+  *)                    CP_SEP=":" ;;
+esac
+
+if [ -z "$JFX" ] || [ -z "$JRE_WIN" ]; then
+  echo "[错误] 请先设置 JFX 和 JRE_WIN 环境变量，再运行 build.sh。"
+  echo "  JFX      = JavaFX SDK 的 lib 目录（含 javafx-*.jar）或展开的模块目录"
+  echo "  JRE_WIN  = Windows JRE 目录（需包含 bin/javaw.exe 和 JavaFX 模块）"
+  exit 1
+fi
+
+# 把 JavaFX 目录下的 jar 拼成 --module-path 可识别的列表
+JFX_MP=""
+for j in "$JFX"/javafx-*.jar; do
+  [ -f "$j" ] || continue
+  if [ -n "$JFX_MP" ]; then JFX_MP="$JFX_MP$CP_SEP$j"; else JFX_MP="$j"; fi
+done
+[ -z "$JFX_MP" ] && JFX_MP="$JFX"
+
+echo "===== 1. 清理并编译 ====="
+rm -rf build/classes
+mkdir -p build/classes
+javac -encoding UTF-8 \
+  --module-path "$JFX_MP" \
+  --add-modules javafx.controls,javafx.fxml \
+  -cp "lib/json.jar${CP_SEP}lib/sqlite-jdbc.jar" \
+  -d build/classes $(find src -name "*.java")
+echo "编译完成"
+
+echo "===== 2. 展开依赖到 classes（打 fat jar） ====="
+cd build/classes
+# 展开 org.json
+unzip -qo "$ROOT/lib/json.jar" -x "META-INF/MANIFEST.MF" "META-INF/*.SF" "META-INF/*.DSA" "META-INF/*.RSA" || true
+# 展开 sqlite-jdbc（含 Windows 原生库）
+unzip -qo "$ROOT/lib/sqlite-jdbc.jar" -x "META-INF/MANIFEST.MF" "META-INF/*.SF" "META-INF/*.DSA" "META-INF/*.RSA" || true
+cd "$ROOT"
+
+echo "===== 3. 打 fat jar ====="
+mkdir -p dist/TuwaServer/app
+cat > build/manifest.txt << 'EOF'
+Manifest-Version: 1.0
+Main-Class: com.tuwa.pc.ui.MainApp
+
+EOF
+jar cfm dist/TuwaServer/app/TuwaServer.jar build/manifest.txt -C build/classes .
+echo "jar 大小: $(du -h dist/TuwaServer/app/TuwaServer.jar | cut -f1)"
+
+echo "===== 4. 编译 Windows exe 启动器 ====="
+mkdir -p build/launcher
+cat > build/launcher/launcher.c << 'CEOF'
+/*
+ * 途蛙本地服务器 PC 版 —— Windows 启动器
+ * 作用：用内置的 Liberica JRE 启动 app\TuwaServer.jar，无需用户安装 Java。
+ * 若检测到 javaw.exe 缺失，给出明确提示。
+ */
+#include <windows.h>
+#include <stdio.h>
+#include <shlwapi.h>
+
+#pragma comment(lib, "shlwapi.lib")
+
+static void showError(const char *msg) {
+    MessageBoxA(NULL, msg, "途蛙本地服务器", MB_OK | MB_ICONERROR);
+}
+
+int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
+    char exePath[MAX_PATH];
+    char baseDir[MAX_PATH];
+    char jrew[MAX_PATH];
+    char javaw[MAX_PATH];
+    char jar[MAX_PATH];
+    char cmdLine[4096];
+
+    /* 取本 exe 所在目录 */
+    GetModuleFileNameA(NULL, exePath, MAX_PATH);
+    strcpy_s(baseDir, MAX_PATH, exePath);
+    PathRemoveFileSpecA(baseDir);
+
+    /* 内置 JRE 的 javaw.exe */
+    sprintf_s(jrew, MAX_PATH, "%s\\jre\\bin\\javaw.exe", baseDir);
+    sprintf_s(javaw, MAX_PATH, "%s\\jre\\bin\\java.exe", baseDir);
+    sprintf_s(jar, MAX_PATH, "%s\\app\\TuwaServer.jar", baseDir);
+
+    if (GetFileAttributesA(jar) == INVALID_FILE_ATTRIBUTES) {
+        showError("找不到 app\\TuwaServer.jar，请确认程序完整解压后再运行。");
+        return 1;
+    }
+
+    /* 优先 javaw.exe（无控制台窗口） */
+    char *javaBin = jrew;
+    if (GetFileAttributesA(jrew) == INVALID_FILE_ATTRIBUTES) {
+        javaBin = javaw;
+        if (GetFileAttributesA(javaw) == INVALID_FILE_ATTRIBUTES) {
+            showError("找不到内置 Java 运行环境 (jre\\bin\\javaw.exe)。\n请确认 jre 目录已完整解压。");
+            return 1;
+        }
+    }
+
+    /* 组装命令行：--add-modules 启用 JavaFX（Liberica Full JRE 内置） */
+    sprintf_s(cmdLine, sizeof(cmdLine),
+        "\"%s\" --add-modules javafx.controls,javafx.fxml "
+        "-Dfile.encoding=UTF-8 -Dtuwa.app.dir=\"%s\" "
+        "-jar \"%s\"",
+        javaBin, baseDir, jar);
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    ZeroMemory(&pi, sizeof(pi));
+
+    if (!CreateProcessA(NULL, cmdLine, NULL, NULL, FALSE, 0, NULL, baseDir, &si, &pi)) {
+        char err[512];
+        sprintf_s(err, sizeof(err),
+            "启动 Java 虚拟机失败。\n\n命令：%s\n错误码：%lu\n\n"
+            "如果提示权限不足，请右键以管理员身份运行（DNS 需要 53 端口）。",
+            cmdLine, (unsigned long)GetLastError());
+        showError(err);
+        return 1;
+    }
+
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 0;
+}
+CEOF
+
+command -v "$MINGW_CC" >/dev/null 2>&1 || MINGW_CC="gcc"
+if ! command -v "$MINGW_CC" >/dev/null 2>&1; then
+  echo "[错误] 找不到 MinGW-w64 C 编译器。请安装后重试，或设置 MINGW_CC 指向 gcc.exe。"
+  exit 1
+fi
+"$MINGW_CC" -O2 -mwindows \
+  -o dist/TuwaServer/TuwaServer.exe build/launcher/launcher.c \
+  -lshlwapi
+echo "启动器大小: $(du -h dist/TuwaServer/TuwaServer.exe 2>/dev/null | cut -f1)"
+
+echo "===== 4b. 编译网卡层 DNS 劫持 / TCP 透明代理引擎 ====="
+"$MINGW_CC" -O2 \
+  -o dist/TuwaServer/DnsHijack.exe native/dnshijack.c \
+  -lws2_32
+echo "DnsHijack.exe 大小: $(du -h dist/TuwaServer/DnsHijack.exe 2>/dev/null | cut -f1)"
+
+echo "===== 5. 复制 Windows JRE（含 JavaFX） ====="
+rm -rf dist/TuwaServer/jre
+cp -r "$JRE_WIN" dist/TuwaServer/jre
+echo "JRE 复制完成: $(du -sh dist/TuwaServer/jre | cut -f1)"
+echo "javaw 检查: $(ls dist/TuwaServer/jre/bin/javaw.exe 2>&1)"
+
+echo "===== 5b. 复制 Npcap 安装包 ====="
+NPCAP_SRC="$ROOT/thirdparty/npcap-1.90.exe"
+if [ -f "$NPCAP_SRC" ]; then
+  cp "$NPCAP_SRC" dist/TuwaServer/npcap-1.90.exe
+  echo "Npcap 安装包已打包: $(du -h dist/TuwaServer/npcap-1.90.exe | cut -f1)"
+else
+  echo "[警告] 找不到 $NPCAP_SRC，发布包将不含 Npcap 安装包！"
+fi
+
+echo "===== 6. 建立数据目录 ====="
+mkdir -p dist/TuwaServer/data/books/book/v1
+
+echo "===== 7. 写说明文件 ====="
+cat > dist/TuwaServer/使用说明.txt << EOF
+途蛙本地服务器 PC 版
+====================
+版本：v$APP_VERSION
+
+【这是什么】
+官方服务器关闭后，用本机搭建一个"假的"途蛙服务器，让墨水屏阅读器继续正常下载书籍。
+原理：本机开 WiFi 热点 → 阅读器连上来 → DNS 把域名指向本机 → 本机 HTTP 服务器应答。
+DNS 支持 UDP+TCP 双协议，并自动接管固件硬编码的 223.5.5.5 / 223.6.6.6。
+
+【网卡层 DNS 劫持（v2.4 起一键集成，重要）】
+Windows 移动热点的 ICS 会把阅读器发往 223.5.5.5 的 DNS 查询经 NAT 直接转公网，
+程序自带的 socket 层 DNS 服务收不到——这是之前"始终连原服务器"的根本原因。
+v2.4 起，点"启动服务"后程序会自动在后台拉起 DnsHijack.exe（网卡层抓包伪造应答），
+无需再手动开第二个程序；其劫持日志实时显示在程序"日志"标签页中，停止服务时自动关闭。
+★ 前置依赖：需安装 Npcap（安装时保持默认选项），DnsHijack 才能抓包。
+  v2.5 起已内置最新版 Npcap 1.90 安装包（npcap-1.90.exe），软件启动时会自动检测：
+  未安装时会弹窗询问，点确定即打开安装程序（保持默认选项，弹 UAC 时点是），
+  装完重启软件再点"启动服务"即可。若想手动装，也可双击包内的 npcap-1.90.exe。
+  若从未装过，装完 Npcap 后需重启一次电脑。
+
+【公网 IP 直连接管（v2.7 网卡层 TCP 透明代理，重要升级）】
+部分请求学习机不走 DNS，而是直连缓存的官方服务器 IP（如 39.107.79.193:80），
+日志里表现为"[连接] ... → 公网IP:80"——DNS 劫持对这些无效。
+v2.6 尝试"把公网 IP 绑到本机 + 弱主机"让流量本地交付，实测无效：
+Windows 移动热点 ICS 在网卡入口就把发往公网目标的包 NAT 转走了，本机协议栈收不到。
+v2.7 改用与 DNS 劫持相同的、久经考验的网卡层方案：DnsHijack.exe 抓到学习机发往
+公网 :80 的连接后，直接伪造 TCP 应答（SYN-ACK / ACK / 数据 / FIN），源 IP 伪装成
+学习机要连的公网 IP，让学习机以为连上了官方服务器；后端真正桥接到本机 127.0.0.1:80，
+把 HTTP 请求原样转发、把本地服务器的响应原样回传。日志显示"[TCP代理] ... 接管到本地"。
+★ 所有公网 :80 连接一律接管到本机，不挑 IP、不需重连、不留残留 IP。
+★ 只接管明文 80 端口，443 / HTTPS 一律放行，不影响需要证书的服务。
+★ 停止服务时 DnsHijack 进程退出，连接与线程自动清理。
+
+【本地服务数据 + 推送机制（v2.8 重要升级）】
+拦截成功后，学习机会请求 /wms/firm/config/info、/wms/wait/download、/wms/notify、
+/wms/book/push/info/list 等接口。v2.8 把这些接口的返回数据完整对齐原版 Android 服务端：
+- 待下载列表按分类 cId 返回"已推送、未下载、本地有文件"的书，字段与原版逐项一致；
+- 通知接口返回真实通知，学习机据此提示"有新书"；推送详情、推送书单也全部实现。
+- 未推送过书时自动兼容回退：本地已有的书仍可直接下载（老用户不受影响）。
+
+【书目管理：多级文件夹 + 推送按钮】
+- "书目管理"页改为树形显示，按原始层级 功能分类 / 学段 / 出版社组 / 出版社 分层，
+  和云端目录一致；从云端同步的书会自动保留四级路径。
+- 新增"推送到学习机"和"一键推送全部"按钮：选中书或文件夹 → 选目标设备 → 推送。
+  推送后学习机联网即可在待下载列表看到，并收到"新书推送"通知。
+  必须先让学习机连上并请求一次服务（"设备"页出现 SN）才能选择设备推送。
+- 提示：即使不点推送，本机已有的书也能被学习机直接下载（兼容模式）；推送按钮用于
+  精确控制"哪本书推给哪台设备"以及让学习机主动收到新书提醒。
+
+【设备页：设备信息编辑 + 功能模块（v2.9 重要升级）】
+"设备"页完整对齐手机 App：
+- 设备信息卡片显示 昵称 / 出生日期 / 性别 / 年级 / 核酸登记码 / SN / 型号 / 固件版本 / 账号。
+  点"编辑"可修改昵称、出生年月、性别、年级、核酸登记码，保存后学习机下次请求
+  /wms/baby 即返回新值并显示，无需重启服务。
+- 功能模块入口 7 个：学习记录、学习计划、积分、通知、推送队列、功能开关管理、固件配置。
+  积分 / 功能开关 / 固件配置写入设备配置后，学习机请求对应接口即时生效；
+  通知模块可新增通知；学习记录 / 学习计划 / 推送队列实时查看本机数据。
+- 多设备时顶部下拉框切换，每个设备的资料与配置独立保存。
+
+【DNS 两种模式（设置页切换）】
+- 万能劫持（默认，推荐）：所有域名的 A 查询一律返回本机 IP，不管阅读器查什么域名都接住。
+  适合"不清楚固件实际查哪些域名"的情况。缺点：本机自身上网的 DNS 也会被指向本机。
+- 白名单模式：只劫持途蛙/NTP 域名，其它域名放行到真实 DNS。本机上网不受影响，
+  但阅读器若查询白名单外的域名就不会被劫持。
+
+【使用步骤】
+1. 右键 TuwaServer.exe → "以管理员身份运行"
+   （管理员权限是必须的：DNS 要占用 53 端口，HTTP 占用 80 端口）
+
+2. 在程序里点"启动服务"
+
+3. 开启 Windows 移动热点：
+   设置 → 网络和 Internet → 移动热点 → 打开
+   （如果是 Win10 早期版本，也可以用命令：
+     netsh wlan set hostednetwork mode=allow ssid=TuwaServer key=12345678
+     netsh wlan start hostednetwork）
+
+4. 确认"热点 IP"设置正确：
+   Windows 移动热点的网关通常是 192.168.137.1
+   可用 ipconfig 查看"无线局域网适配器 本地连接*"的 IPv4 地址确认
+
+5. 让墨水屏阅读器连接这个热点，然后联网即可
+
+【云端同步（v1.9 新增，推荐）】
+如果你还有官方账号（能短信登录），可从云端把正版资源直接同步下来，
+文件名与官方完全一致，学习机点下载/打开即可命中，无需手动改名：
+1. 打开「云端同步」标签页
+2. 填手机号 → 点"发送验证码" → 填收到的验证码 → 点"登录"
+3. 点"获取我的设备 rid"（会自动填入，也可手动输入 rid）
+4. 点"扫描全部资源"，按四级目录递归列出云端所有分类和书籍（约 441 本）
+5. 勾选要的书点"同步选中"，或点"一键同步全部"
+   下载的文件按官方文件名（如 6418_1672994681729.tc）存入 book/v1/ 并自动入库
+token 只保存在本机 config.json；登录后有效期约 10 天，过期重新短信登录即可。
+
+【离线分享：导出/导入资源包（v2.3 新增）】
+官方服务器关闭后，仍可把已同步的资源打包分享给别人：
+- 导出：云端同步页 → "导出资源包" → 选择保存位置，生成单个 zip
+  （含所有已下载书籍文件 + 书名/分类/作者等元数据）
+- 导入：云端同步页 → "导入资源包" → 选择别人分享的 zip
+  文件按官方文件名还原到 book/v1/，自动入库；已存在的书自动跳过，不重复
+- 对方无需登录官方账号，导入后启动服务，学习机即可正常下载/打开
+- iPhone/安卓手机之间、不同电脑之间均可互传这个 zip 文件
+
+【导入/生成书籍】
+- 导入：书目管理 → "导入 .hd 文件"，选择你已有的 .hd 文件
+- 生成：生成书籍 → 填书名，按格式输入内容 → "生成 .hd 并入库"
+  内容格式：每行一条，用 | 分隔
+    标题|作者|朝代|正文
+  正文中的换行写成 \n
+  示例：
+    静夜思|李白|唐|床前明月光，疑是地上霜。\n举头望明月，低头思故乡。
+
+【常见问题】
+Q: 提示端口被占用？
+A: 80 端口常被 IIS/Skype/Apache 占用。到"设置"页把 HTTP 端口改成 8080，
+   然后用管理员身份执行端口转发：
+   netsh interface portproxy add v4tov4 listenport=80 listenaddress=0.0.0.0 connectport=8080 connectaddress=127.0.0.1
+
+Q: DNS 启动失败？
+A: 一定是没用管理员权限运行。退出后右键"以管理员身份运行"。
+
+Q: 点击"启动服务"后窗口未响应、要等一两分钟才出日志？（v1.8 已修复）
+A: 旧版把网卡绑定/防火墙/端口监听等阻塞命令串行跑在界面线程上，PowerShell 冷启动累计
+   很久，导致窗口卡死、日志最后一次性吐出。v1.8 把整个启动/停止流程移到后台线程，
+   点按钮后立即显示"正在启动…"，日志实时刷新，界面不再未响应。同时把原来十几次
+   PowerShell 调用合并成 2 次，实际启动也快了很多。
+
+Q: 启动服务后 Windows 移动热点自动关闭 / 本机断网？（v1.7 已彻底修复）
+A: 根因：单块 WiFi 机器同时上网+开热点时，物理 WLAN 和热点虚拟网卡都由 ICS 管理。
+   给它们任何一个绑 DNS 接管 IP 都会触发 Windows 网络诊断 DHCP 重置（v1.6 断网+热点退出）
+   或 ICS 重置（v1.4 热点关闭）。v1.7 改为把 223.5.5.5/223.6.6.6 绑到独立的
+   "Microsoft KM-TEST 环回网卡"——物理网卡和热点网卡都不动，实测热点不关、上网正常。
+   首次使用需装一次环回网卡（见下面一问），之后程序自动绑定。
+
+Q: 提示"找不到 KM-TEST 环回网卡"怎么办？（v1.7 新增）
+A: 以管理员身份打开 PowerShell / 命令提示符，运行 hdwwiz 回车，依次选：
+   「是，我已经连接了此硬件」→「安装我手动从列表选择的硬件(高级)」→「网络适配器」
+   → 厂商 Microsoft、型号「Microsoft KM-TEST 环回适配器」→ 一路下一步到完成。
+   装好后重新点"启动服务"即可。这是一次性操作，之后无需再管。
+   （若装的时候提示驱动未签名，搜索"KM-TEST 环回适配器 未签名"按提示临时关闭驱动签名强制。）
+
+Q: 停止服务后热点网卡残留 8.8.8.8 / 8.8.4.4 / 1.1.1.1？（v1.6 已修复）
+A: 旧版按网卡名/索引删除 secondary IP，热点重启后索引变化导致删不干净。v1.6 启动前和停止时
+   都会按 IP 全局清理全部历史接管地址（含旧版残留），无需手动处理。
+
+Q: 阅读器还是连不上？
+A: 检查四点：①程序是否已启动服务 ②热点 IP 设置是否和本机网关一致
+   ③阅读器是否连的是本机的热点 ④日志页有没有 DNS 查询进来。
+   若日志里只有 QQ/搜狗/360 等域名（本机自己），说明阅读器的查询没到本机——
+   确认它连的是本机热点、且热点已开启。开启"万能劫持"后，任意域名的查询都会出现在日志里。
+
+Q: 本机上网变慢或打不开网页？
+A: 万能劫持模式下本机 DNS 也被指向本机。改回"白名单模式"即可（设置页取消勾选万能劫持，保存后重启服务）。
+
+Q: 数据存在哪？
+A: data 目录下：config.json（设置）、tuwa.db（书目数据库）、books（书籍文件）
+
+【目录结构】
+TuwaServer.exe     启动器
+jre\               内置 Java 运行环境（含 JavaFX），无需另外安装 Java
+app\TuwaServer.jar 主程序
+data\              数据目录（设置、数据库、书籍）
+EOF
+
+echo "===== 构建完成 ====="
+echo "输出目录: $(cd dist/TuwaServer && pwd)"
+du -sh dist/TuwaServer

@@ -1,0 +1,26 @@
+# 构建产物（发布包请放到 GitHub Releases，不进源码仓库）
+build/
+dist/
+out/
+*.class
+*.jar
+!lib/*.jar
+
+# 运行时数据（含账号 token、书籍、数据库，绝不入库）
+/data/
+config.json
+tuwa.db
+*.db
+*.log
+
+# 本地工具 / 编辑器 / 系统文件
+.workbuddy/
+.wbapp*.genie
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# 编译生成的原生二进制
+native/*.exe
