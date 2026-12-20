@@ -20,6 +20,7 @@ import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
 import javafx.scene.control.CheckBox;
+import javafx.scene.control.ChoiceDialog;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
 import javafx.scene.control.Tab;
@@ -42,6 +43,7 @@ import javafx.stage.Stage;
 import com.tuwa.pc.data.Database;
 import com.tuwa.pc.data.HdFileGenerator;
 import com.tuwa.pc.data.Prefs;
+import com.tuwa.pc.data.ResourceTypeDetector;
 import com.tuwa.pc.ui.CloudSyncPane;
 import com.tuwa.pc.dns.DnsServer;
 import com.tuwa.pc.dns.WinNet;
@@ -56,7 +58,7 @@ import com.tuwa.pc.server.TuwaHttpServer;
  */
 public class MainApp extends Application {
 
-    public static final String VERSION = "2.11";
+    public static final String VERSION = "2.11.1";
 
     private File dataDir;
     private File booksDir;
@@ -285,10 +287,21 @@ public class MainApp extends Application {
 
     private void importBook(Stage stage) {
         FileChooser fc = new FileChooser();
-        fc.setTitle("选择 .hd 书籍文件");
-        fc.getExtensionFilters().add(new FileChooser.ExtensionFilter("途蛙书籍", "*.hd", "*.tc", "*.bin"));
+        fc.setTitle("选择 .hd / .tc / .bin 资源文件");
+        fc.getExtensionFilters().add(new FileChooser.ExtensionFilter("途蛙资源", "*.hd", "*.tc", "*.bin"));
         List<File> files = fc.showOpenMultipleDialog(stage);
         if (files == null || files.isEmpty()) return;
+
+        ChoiceDialog<String> typeDialog = new ChoiceDialog<>(
+                ResourceTypeDetector.AUTO, ResourceTypeDetector.choices());
+        typeDialog.setTitle("资源类型");
+        typeDialog.setHeaderText("选择本次导入的资源类型");
+        typeDialog.setContentText("“自动识别”会按 .hd 文件内容判断单词 / 句子 / 诗文；"
+                + ".tc / .bin 默认归为电子书。");
+        Optional<String> typeChoice = typeDialog.showAndWait();
+        if (!typeChoice.isPresent()) return;
+        String chosenType = typeChoice.get();
+
         Database db = Database.get();
         int imported = 0;
         for (File f : files) {
@@ -297,6 +310,8 @@ public class MainApp extends Application {
                 File dest = new File(booksDir, "book/v1/" + f.getName());
                 Files.copy(f.toPath(), dest.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
 
+                int cId = ResourceTypeDetector.resolveCategoryId(chosenType, f);
+                String catName = ResourceTypeDetector.categoryName(cId);
                 Book b = new Book();
                 b.name = f.getName().replaceAll("\\.(hd|tc|bin)$", "");
                 b.fileName = f.getName();
@@ -305,22 +320,23 @@ public class MainApp extends Application {
                 b.fileExt = f.getName().contains(".") ? f.getName().substring(f.getName().lastIndexOf('.') + 1) : "hd";
                 b.pushId = db.nextPushId();
                 b.bookId = (int) (Math.abs(f.getName().hashCode()) % 90000);
-                b.categoryId = 6;
-                b.category = "电子书";
-                b.l1CategoryId = 6;
-                b.l1CategoryName = "电子书";
+                b.categoryId = cId;
+                b.category = catName;
+                b.l1CategoryId = cId;
+                b.l1CategoryName = catName;
                 b.md5 = md5Hex(f);
                 b.count = 1;
                 b.updateTime = System.currentTimeMillis() / 1000;
                 db.insertBook(b);
                 imported++;
-                log("导入书籍: " + f.getName() + " (pushId=" + b.pushId + ", " + f.length() + " 字节)");
+                log("导入资源: " + f.getName() + " (pushId=" + b.pushId + ", 归类=" + catName
+                        + ", " + f.length() + " 字节)");
             } catch (IOException ex) {
                 log("导入失败 " + f.getName() + ": " + ex.getMessage());
             }
         }
         refreshBooks();
-        log("共导入 " + imported + " 本");
+        log("共导入 " + imported + " 个资源");
     }
 
     /** 打开选中资源的文件解析界面：解析 → 墨水屏预览 → 编辑 → 另存/生成。 */
@@ -783,7 +799,7 @@ public class MainApp extends Application {
         log("=== 服务已启动 ===");
         log("HTTP: 0.0.0.0:" + httpPort);
         if (dnsOk) {
-            log("版本: v" + VERSION + "（DNS 劫持 + TCP 透明代理 + 一键传电子书 + 云端下载后推送 + 资源解析/墨水屏预览/编辑）");
+            log("版本: v" + VERSION + "（DNS 劫持 + TCP 透明代理 + 一键传资源 + 资源类型选择/自动识别 + 云端下载后推送 + 墨水屏预览/编辑）");
             log("DNS 模式: " + (universal ? "万能劫持（所有域名 → " + p.getHotspotIp() + "）" : "白名单劫持（仅途蛙/NTP 域名）"));
             log("DNS:  " + dnsServer.bindAddresses() + " （UDP）");
             log("DNS:  " + dnsServer.tcpBindAddresses() + " （TCP）");

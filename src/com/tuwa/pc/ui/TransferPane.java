@@ -2,6 +2,7 @@ package com.tuwa.pc.ui;
 
 import com.tuwa.pc.data.Database;
 import com.tuwa.pc.data.Prefs;
+import com.tuwa.pc.data.ResourceTypeDetector;
 import com.tuwa.pc.model.Book;
 import javafx.application.Platform;
 import javafx.beans.property.SimpleStringProperty;
@@ -21,13 +22,13 @@ import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableView;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
+import javafx.scene.control.cell.ComboBoxTableCell;
 import javafx.scene.control.cell.PropertyValueFactory;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
 import javafx.stage.FileChooser;
 import javafx.stage.Stage;
-import javafx.util.StringConverter;
 
 import java.io.File;
 import java.nio.file.Files;
@@ -40,10 +41,12 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 「传电子书」标签页 —— 一站式把本地 .hd/.tc/.bin 文件导入书库并推送到学习机。
+ * 「传资源」标签页 —— 一站式把本地 .hd/.tc/.bin 文件导入书库并推送到学习机。
  *
  * 相比旧版"导入 .hd"+"推送"两步操作，这里把复制、入库、分配 pushId、分类、
  * 推送通知、进度反馈串成一条完整流程，并支持重复文件覆盖更新。
+ * .hd 资源默认按内部内容自动识别类型（单词 / 句子 / 诗文），也可在表格中
+ * 为每个文件单独指定资源类型。
  */
 public class TransferPane {
 
@@ -53,15 +56,17 @@ public class TransferPane {
     private final Runnable refreshBooks;
 
     private final ObservableList<TransferRow> rows = FXCollections.observableArrayList();
+    private final ObservableList<String> typeOptions =
+            FXCollections.observableArrayList(ResourceTypeDetector.choices());
     private final TableView<TransferRow> table = new TableView<>();
     private final ComboBox<String> deviceCombo = new ComboBox<>();
-    private final ComboBox<Book.Category> categoryCombo = new ComboBox<>();
+    private final ComboBox<String> categoryCombo = new ComboBox<>();
     private final CheckBox pushChk = new CheckBox("导入后推送到学习机");
     private final ProgressBar progress = new ProgressBar(0);
     private final Label progressLabel = new Label("");
     private final TextArea logArea = new TextArea();
 
-    private final Button addBtn = new Button("选择电子书文件…");
+    private final Button addBtn = new Button("选择资源文件…");
     private final Button removeBtn = new Button("移除选中");
     private final Button clearBtn = new Button("清空列表");
     private final Button refreshDevBtn = new Button("刷新设备");
@@ -81,22 +86,31 @@ public class TransferPane {
         VBox box = new VBox(10);
         box.setPadding(new Insets(12));
 
-        // 文件列表
+        // 文件列表（资源类型可直接点击单元格修改）
         table.setItems(rows);
+        table.setEditable(true);
         table.getSelectionModel().setSelectionMode(SelectionMode.MULTIPLE);
         TableColumn<TransferRow, String> cName = new TableColumn<>("文件");
         cName.setCellValueFactory(new PropertyValueFactory<>("name"));
-        cName.setPrefWidth(300);
+        cName.setPrefWidth(260);
         TableColumn<TransferRow, String> cSize = new TableColumn<>("大小");
         cSize.setCellValueFactory(new PropertyValueFactory<>("size"));
-        cSize.setPrefWidth(90);
+        cSize.setPrefWidth(80);
+        TableColumn<TransferRow, String> cType = new TableColumn<>("资源类型");
+        cType.setCellValueFactory(new PropertyValueFactory<>("type"));
+        cType.setCellFactory(ComboBoxTableCell.forTableColumn(typeOptions));
+        cType.setOnEditCommit(e -> {
+            TransferRow row = e.getRowValue();
+            if (row != null && e.getNewValue() != null) row.setType(e.getNewValue());
+        });
+        cType.setPrefWidth(120);
         TableColumn<TransferRow, String> cStatus = new TableColumn<>("状态");
         cStatus.setCellValueFactory(new PropertyValueFactory<>("status"));
-        cStatus.setPrefWidth(100);
+        cStatus.setPrefWidth(90);
         TableColumn<TransferRow, String> cNote = new TableColumn<>("说明");
         cNote.setCellValueFactory(new PropertyValueFactory<>("note"));
-        cNote.setPrefWidth(280);
-        table.getColumns().addAll(cName, cSize, cStatus, cNote);
+        cNote.setPrefWidth(300);
+        table.getColumns().addAll(cName, cSize, cType, cStatus, cNote);
         table.setPrefHeight(220);
         VBox.setVgrow(table, Priority.ALWAYS);
 
@@ -106,28 +120,18 @@ public class TransferPane {
         clearBtn.setOnAction(e -> rows.clear());
         fileBar.getChildren().addAll(addBtn, removeBtn, clearBtn);
 
-        // 设备 / 分类
+        // 设备 / 默认资源类型
         deviceCombo.setEditable(true);
-        deviceCombo.setPrefWidth(260);
-        categoryCombo.setItems(FXCollections.observableArrayList(Book.CATEGORIES));
-        categoryCombo.setValue(findCategory(6));
-        categoryCombo.setConverter(new StringConverter<Book.Category>() {
-            @Override
-            public String toString(Book.Category c) {
-                return c == null ? "" : c.name;
-            }
-
-            @Override
-            public Book.Category fromString(String s) {
-                return null;
-            }
-        });
+        deviceCombo.setPrefWidth(230);
+        categoryCombo.setItems(typeOptions);
+        categoryCombo.setValue(ResourceTypeDetector.AUTO);
+        categoryCombo.setPrefWidth(120);
         refreshDevBtn.setOnAction(e -> refreshDevices());
 
         HBox targetBar = new HBox(8);
         targetBar.getChildren().addAll(
                 new Label("目标设备 SN:"), deviceCombo, refreshDevBtn,
-                new Label("归类:"), categoryCombo, pushChk);
+                new Label("默认资源类型:"), categoryCombo, pushChk);
 
         // 开始按钮 / 进度
         startBtn.setStyle("-fx-base: #1976D2; -fx-text-fill: white; -fx-font-weight: bold;");
@@ -142,6 +146,8 @@ public class TransferPane {
 
         Label tip = new Label("说明：选择 .hd / .tc / .bin 文件后点「开始传书」，会自动复制到 book/v1/、写入书库、"
                 + "分配 pushId，并按所选设备推送通知。重复文件会覆盖更新，不会重复入库。\n"
+                + "资源类型默认“自动识别”：.hd 会按内部内容判断单词/句子/诗文，其余文件归为电子书；"
+                + "也可在表格的“资源类型”列逐项修改，或在上方选择本批默认类型。\n"
                 + "目标设备 SN 可直接输入；学习机连过一次服务后点「刷新设备」即可从列表选择。\n"
                 + "书籍目录: " + booksDir.getAbsolutePath());
         tip.setStyle("-fx-text-fill: #666;");
@@ -151,28 +157,31 @@ public class TransferPane {
         return box;
     }
 
-    private static Book.Category findCategory(int cId) {
-        for (Book.Category c : Book.CATEGORIES) {
-            if (c.cId == cId) return c;
-        }
-        return Book.CATEGORIES.get(0);
+    private String defaultType() {
+        String v = trim(categoryCombo.getValue());
+        return v.isEmpty() ? ResourceTypeDetector.AUTO : v;
     }
 
     private void chooseFiles() {
         FileChooser fc = new FileChooser();
-        fc.setTitle("选择要传给学习机的电子书");
+        fc.setTitle("选择要传给学习机的资源文件");
         fc.getExtensionFilters().add(new FileChooser.ExtensionFilter(
-                "途蛙电子书 (.hd/.tc/.bin)", "*.hd", "*.tc", "*.bin"));
+                "途蛙资源 (.hd/.tc/.bin)", "*.hd", "*.tc", "*.bin"));
         List<File> files = fc.showOpenMultipleDialog(stage);
         if (files == null || files.isEmpty()) return;
+        String def = defaultType();
         for (File f : files) {
             boolean exists = false;
             for (TransferRow r : rows) {
                 if (r.file.getAbsolutePath().equals(f.getAbsolutePath())) { exists = true; break; }
             }
-            if (!exists) rows.add(new TransferRow(f));
+            if (!exists) {
+                TransferRow row = new TransferRow(f);
+                row.setType(def);
+                rows.add(row);
+            }
         }
-        appendLog("已选择 " + rows.size() + " 个文件");
+        appendLog("已选择 " + rows.size() + " 个资源文件，默认类型：" + def);
     }
 
     private void refreshDevices() {
@@ -201,7 +210,6 @@ public class TransferPane {
             warn("请填写或选择目标设备 SN（也可取消勾选“导入后推送到学习机”）");
             return;
         }
-        final int cId = categoryCombo.getValue() == null ? 6 : categoryCombo.getValue().cId;
         final boolean doPush = pushChk.isSelected();
         final List<TransferRow> snapshot = new ArrayList<>(rows);
 
@@ -218,8 +226,14 @@ public class TransferPane {
                     progressLabel.setText(index + " / " + snapshot.size());
                 });
                 try {
+                    int cId = ResourceTypeDetector.resolveCategoryId(row.getType(), row.file);
+                    String catName = ResourceTypeDetector.categoryName(cId);
+                    if (ResourceTypeDetector.AUTO.equals(row.getType())) {
+                        final String detected = catName;
+                        Platform.runLater(() -> row.setNote("自动识别：" + detected));
+                    }
                     Book b = importBook(row.file, cId);
-                    String note = "pushId=" + b.pushId + " bookId=" + b.bookId;
+                    String note = "pushId=" + b.pushId + " bookId=" + b.bookId + " 归类=" + catName;
                     if (doPush) {
                         Platform.runLater(() -> row.setNote("推送中"));
                         Database db = Database.get();
@@ -348,6 +362,7 @@ public class TransferPane {
         addBtn.setDisable(busy);
         removeBtn.setDisable(busy);
         clearBtn.setDisable(busy);
+        categoryCombo.setDisable(busy);
         refreshDevBtn.setDisable(busy);
         startBtn.setDisable(busy);
     }
@@ -369,6 +384,7 @@ public class TransferPane {
     /** 表格行。 */
     public static class TransferRow {
         private final File file;
+        private final StringProperty type = new SimpleStringProperty(ResourceTypeDetector.AUTO);
         private final StringProperty status = new SimpleStringProperty("待传输");
         private final StringProperty note = new SimpleStringProperty("");
 
@@ -378,6 +394,9 @@ public class TransferPane {
 
         public String getName() { return file.getName(); }
         public String getSize() { return formatSize(file.length()); }
+        public String getType() { return type.get(); }
+        public void setType(String s) { type.set(s == null ? ResourceTypeDetector.AUTO : s); }
+        public StringProperty typeProperty() { return type; }
         public String getStatus() { return status.get(); }
         public void setStatus(String s) { status.set(s); }
         public StringProperty statusProperty() { return status; }
