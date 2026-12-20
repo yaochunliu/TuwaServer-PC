@@ -309,15 +309,22 @@ public class TransferPane {
         int generatedBookId = -1;
         String ext;
 
+        // 【v2.14.3】文件名统一用官方惯例「bookId_时间戳.ext」，不能直接用原始文件名。
+        // 原始名可能含空格/中文（如「使用说明 - 副本.hd」），学习机解析下载 URL 时
+        // 会被空格截断，只取到「使用说明」，导致下载 404。
+        // 书名保留在数据库 name 字段里，设备列表显示的仍是原始名。
+        long ts = System.currentTimeMillis();
+        int bookId = (int) (ts % 90000) + 10000;
+
         if ("txt".equalsIgnoreCase(srcExt)) {
             ext = "hd";
-            dest = new File(booksDir, "book/v1/" + stripExtension(src.getName()) + ".hd");
+            dest = new File(booksDir, "book/v1/" + bookId + "_" + ts + ".hd");
             Files.createDirectories(dest.getParentFile().toPath());
             generatedBookId = TxtToHdConverter.convert(src, dest);
         } else if ("hd".equalsIgnoreCase(srcExt) || "tc".equalsIgnoreCase(srcExt)
                 || "bin".equalsIgnoreCase(srcExt)) {
             ext = srcExt.toLowerCase();
-            dest = new File(booksDir, "book/v1/" + src.getName());
+            dest = new File(booksDir, "book/v1/" + bookId + "_" + ts + "." + ext);
             Files.createDirectories(dest.getParentFile().toPath());
             Files.copy(src.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING);
         } else {
@@ -325,14 +332,16 @@ public class TransferPane {
         }
 
         Database db = Database.get();
+        // 同一本书（按原始文件名+书名）重复导入时覆盖更新，保留原 pushId
         Book exist = db.getBookByFileName(dest.getName());
+        if (exist == null) exist = db.getBookByName(stripExtension(src.getName()));
         Book b = new Book();
         b.name = stripExtension(src.getName());
         b.fileName = dest.getName();
         b.filePath = dest.getAbsolutePath();
         b.fileSize = dest.length();
         b.fileExt = ext;
-        b.bookId = generatedBookId > 0 ? generatedBookId : parseBookId(dest.getName());
+        b.bookId = generatedBookId > 0 ? generatedBookId : bookId;
         b.pushId = exist != null && exist.pushId > 0 ? exist.pushId : db.nextPushId();
         b.categoryId = cId;
         b.category = Book.categoryIdToName(cId);

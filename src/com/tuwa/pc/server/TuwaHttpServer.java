@@ -1053,6 +1053,38 @@ public class TuwaHttpServer {
             File f = new File(booksDir, fileName);
             if (f.exists()) file = f;
         }
+        // 4. 【v2.14.3】按书名回退：学习机请求的 URL 可能只带了书名
+        //    （如「/book/v1/使用说明」），而磁盘文件名是「使用说明 - 副本.hd」——
+        //    学习机解析含空格的 URL 时会截断。此时按书名在数据库里找对应书籍。
+        if (file == null && db != null) {
+            Book b = db.getBookByName(fileName);
+            if (b != null && b.filePath != null && !b.filePath.isEmpty()) {
+                File f = new File(b.filePath);
+                if (f.exists()) file = f;
+            }
+            if (file == null) {
+                // 书名完全匹配不到时，去掉扩展名再试一次
+                String bare = stripExtension(fileName);
+                if (!bare.equals(fileName)) {
+                    Book b2 = db.getBookByName(bare);
+                    if (b2 != null && b2.filePath != null && !b2.filePath.isEmpty()) {
+                        File f = new File(b2.filePath);
+                        if (f.exists()) file = f;
+                    }
+                }
+            }
+            // 5. 前缀匹配：请求的是书名的一部分（如「使用说明」对应「使用说明 - 副本」）
+            if (file == null) {
+                List<Book> all = db.getAllBooks();
+                for (Book b3 : all) {
+                    if (b3.name == null || b3.filePath == null || b3.filePath.isEmpty()) continue;
+                    if (b3.name.equals(fileName) || b3.name.startsWith(fileName)) {
+                        File f = new File(b3.filePath);
+                        if (f.exists()) { file = f; break; }
+                    }
+                }
+            }
+        }
 
         if (file == null || !file.exists()) {
             try {
@@ -1135,6 +1167,13 @@ public class TuwaHttpServer {
     // ------------------------------------------------------------------
     // 响应工具
     // ------------------------------------------------------------------
+
+    /** 去掉扩展名（只去最后一段）。 */
+    private static String stripExtension(String name) {
+        if (name == null) return "";
+        int dot = name.lastIndexOf('.');
+        return dot > 0 ? name.substring(0, dot) : name;
+    }
 
     private int sendJsonResponse(OutputStream output, int statusCode, JSONObject json) {
         try {
