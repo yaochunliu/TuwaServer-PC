@@ -1,8 +1,10 @@
 package com.tuwa.pc.data;
 
 import java.io.ByteArrayOutputStream;
+import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.IOException;
+import javax.imageio.ImageIO;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -37,18 +39,31 @@ public final class HdFileGenerator {
         private final String author;
         private final String dynasty;
         private final String content;
+        /** 可选：8B 头 + 1bpp 像素的插图块。 */
+        private final byte[] imageBlock;
+        /** 可选：MP3 音频（明文 ID3/帧同步）。 */
+        private final byte[] audio;
 
         public PoemItem(String title, String author, String dynasty, String content) {
+            this(title, author, dynasty, content, null, null);
+        }
+
+        public PoemItem(String title, String author, String dynasty, String content,
+                        byte[] imageBlock, byte[] audio) {
             this.title = title == null ? "" : title;
             this.author = author == null ? "" : author;
             this.dynasty = dynasty == null ? "" : dynasty;
             this.content = content == null ? "" : content;
+            this.imageBlock = imageBlock;
+            this.audio = audio;
         }
 
         public String getTitle() { return title; }
         public String getAuthor() { return author; }
         public String getDynasty() { return dynasty; }
         public String getContent() { return content; }
+        public byte[] getImageBlock() { return imageBlock; }
+        public byte[] getAudio() { return audio; }
     }
 
     /**
@@ -108,6 +123,14 @@ public final class HdFileGenerator {
             entries.add(intEntry(area, 405, 1));
             addStringEntry(entries, area, key, 406, "");
             addStringEntry(entries, area, key, 2000, poem.getContent());
+            // 可选插图（etype=4, eid=4，明文 1bpp 位图块）
+            if (poem.getImageBlock() != null && poem.getImageBlock().length > 8) {
+                entries.add(binaryEntry(area, 4, 4, poem.getImageBlock()));
+            }
+            // 可选朗读音频（etype=4, eid=4，明文 MP3；解析器按块头区分图片/音频）
+            if (poem.getAudio() != null && poem.getAudio().length > 0) {
+                entries.add(binaryEntry(area, 4, 4, poem.getAudio()));
+            }
             groupEntries.add(entries.toArray(new int[0][]));
         }
 
@@ -241,6 +264,12 @@ public final class HdFileGenerator {
         entries.add(new int[]{2, sub, eid, storedLen, off});
     }
 
+    /** 追加一个二进制型 entry（etype=4），载荷原样写入数据区。 */
+    private static int[] binaryEntry(DataArea area, int etype, int eid, byte[] data) {
+        int off = area.add(data);
+        return new int[]{etype, 0, eid, data.length, off};
+    }
+
     // 小端写入工具
     static void putU32(byte[] b, int o, long v) {
         b[o] = (byte) (v & 0xFF);
@@ -279,9 +308,32 @@ public final class HdFileGenerator {
         }
     }
 
+    /** 读取图片并转成 232×344 1bpp 位图块（供 HD 条目插图使用）。 */
+    private static byte[] readImageBlock(File f) {
+        try {
+            BufferedImage bi = ImageIO.read(f);
+            if (bi == null || bi.getWidth() <= 0 || bi.getHeight() <= 0) return null;
+            int w = bi.getWidth(), h = bi.getHeight();
+            int[] argb = new int[w * h];
+            bi.getRGB(0, 0, w, h, argb, 0, w);
+            byte[] packed = TcFileGenerator.INSTANCE.scaleAndDither(argb, w, h);
+            return TcFileGenerator.packBitmap1bpp(packed);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static byte[] readFileQuiet(File f) {
+        try {
+            return f.isFile() ? Files.readAllBytes(f.toPath()) : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     /**
      * 从纯文本解析作品列表。
-     * 格式：每行一条，标题|作者|朝代|正文，正文里的 \n 写成字面量 \n
+     * 格式：每行一条，标题|作者|朝代|正文[|图片路径[|音频路径]]，正文里的 \n 写成字面量 \n
      */
     public List<PoemItem> parsePoemsFromText(String text) {
         List<PoemItem> poems = new ArrayList<>();
@@ -302,7 +354,17 @@ public final class HdFileGenerator {
             String dynasty = parts.length > 2 ? parts[2].trim() : "";
             String content = parts.length > 3 ? parts[3].trim() : "";
             content = content.replace("\\n", "\n");
-            poems.add(new PoemItem(title, author, dynasty, content));
+            byte[] imageBlock = null;
+            byte[] audio = null;
+            if (parts.length > 4 && !parts[4].trim().isEmpty()) {
+                byte[] img = readImageBlock(new File(parts[4].trim()));
+                if (img != null) imageBlock = img;
+            }
+            if (parts.length > 5 && !parts[5].trim().isEmpty()) {
+                byte[] snd = readFileQuiet(new File(parts[5].trim()));
+                if (snd != null && snd.length > 0) audio = snd;
+            }
+            poems.add(new PoemItem(title, author, dynasty, content, imageBlock, audio));
         }
         return poems;
     }

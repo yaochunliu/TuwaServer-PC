@@ -57,7 +57,7 @@ import com.tuwa.pc.server.TuwaHttpServer;
  */
 public class MainApp extends Application {
 
-    public static final String VERSION = "2.12.1";
+    public static final String VERSION = "2.13";
 
     private File dataDir;
     private File booksDir;
@@ -323,7 +323,7 @@ public class MainApp extends Application {
             return;
         }
         try {
-            new FileInspector(stage, file, this::refreshBooks).show();
+            new FileInspector(stage, file, booksDir, this::refreshBooks).show();
             log("打开解析预览：" + file.getAbsolutePath());
         } catch (Exception e) {
             log("打开解析界面失败：" + e.getMessage());
@@ -757,7 +757,7 @@ public class MainApp extends Application {
         log("=== 服务已启动 ===");
         log("HTTP: 0.0.0.0:" + httpPort);
         if (dnsOk) {
-            log("版本: v" + VERSION + "（DNS 劫持 + TCP 透明代理 + 书目管理集成传资源 + txt转hd + 资源类型选择 + 墨水屏预览/编辑 + 纯文本电子书预览 + 劫持稳定性修复）");
+            log("版本: v" + VERSION + "（DNS 劫持 + TCP 透明代理 + 书目管理集成传资源 + 图片解析预览 + 分层新建 HD/TC + 纯文本电子书 + 劫持稳定性修复）");
             log("DNS 模式: " + (universal ? "万能劫持（所有域名 → " + p.getHotspotIp() + "）" : "白名单劫持（仅途蛙/NTP 域名）"));
             log("DNS:  " + dnsServer.bindAddresses() + " （UDP）");
             log("DNS:  " + dnsServer.tcpBindAddresses() + " （TCP）");

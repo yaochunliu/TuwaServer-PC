@@ -181,9 +181,15 @@ public final class HdFileParser {
                         poem.setExampleAudioSize(param1);
                         poem.setExampleAudioOffset(param2);
                     } else {
-                        // 古诗/知识卡片的可播放音频块（实际承载朗读）
-                        poem.setImgSize(param1);
-                        poem.setImgOffset(param2);
+                        // etype=4 的非音频槽位：可能是朗读音频，也可能是 1bpp 图片块。
+                        // 先按头判定图片，避免把图片当音频解密、也避免把音频误画成图。
+                        byte[] raw = readRawBlock((int) param2, (int) param1);
+                        if (isBitmapBlock(raw)) {
+                            poem.getImages().add(raw);
+                        } else {
+                            poem.setImgSize(param1);
+                            poem.setImgOffset(param2);
+                        }
                     }
                     break;
                 }
@@ -247,6 +253,20 @@ public final class HdFileParser {
         while (end < raw.length && raw[end] != 0) end++;
         if (end == 0) return "";
         return new String(raw, 0, end, StandardCharsets.UTF_8);
+    }
+
+    /**
+     * 判定一个二进制块是否为墨水屏 1bpp 位图：8B 头 {u16 w, u16 h, u32 stride}
+     * + 行优先像素（MSB 左，0=黑 1=白）。与 TC/BIN 的位图格式一致。
+     */
+    public static boolean isBitmapBlock(byte[] raw) {
+        if (raw == null || raw.length < 16) return false;
+        int w = (raw[0] & 0xFF) | ((raw[1] & 0xFF) << 8);
+        int h = (raw[2] & 0xFF) | ((raw[3] & 0xFF) << 8);
+        if (w < 8 || h < 8 || w > 2048 || h > 2048) return false;
+        int stride = (w + 7) / 8;
+        long need = 8L + (long) stride * h;
+        return need <= raw.length && need >= 16;
     }
 
     private long getU32(int offset) {
@@ -355,6 +375,8 @@ public final class HdFileParser {
         private final List<String> translations = new ArrayList<String>();
         private final List<String> annotations = new ArrayList<String>();
         private final List<HdEntry> entries = new ArrayList<HdEntry>();
+        /** 该条目内嵌的 1bpp 位图块（etype=4，已按头判定），可能是封面/正文插图。 */
+        private final List<byte[]> images = new ArrayList<byte[]>();
         private int blockOffset, blockSize, entryCount;
         private String word = "", phonetic = "", meaning = "";
         private long wordAudioSize, wordAudioOffset;
@@ -387,6 +409,7 @@ public final class HdFileParser {
         public List<String> getTranslations() { return translations; }
         public List<String> getAnnotations() { return annotations; }
         public List<HdEntry> getEntries() { return entries; }
+        public List<byte[]> getImages() { return images; }
         public int getBlockOffset() { return blockOffset; }
         public void setBlockOffset(int blockOffset) { this.blockOffset = blockOffset; }
         public int getBlockSize() { return blockSize; }
@@ -441,6 +464,13 @@ public final class HdFileParser {
         public byte[] getRawData() { return rawData; }
         public byte[] getCryptoKey() { return cryptoKey; }
         public int getTotalPoems() { return poems.size(); }
+
+        /** 全书内嵌位图块（按条目顺序）。 */
+        public List<byte[]> getImages() {
+            List<byte[]> all = new ArrayList<byte[]>();
+            for (HdPoem p : poems) all.addAll(p.getImages());
+            return all;
+        }
 
         public String getAllText() {
             StringBuilder sb = new StringBuilder();

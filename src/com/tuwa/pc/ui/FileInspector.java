@@ -5,6 +5,7 @@ import com.tuwa.pc.data.HdCrypto;
 import com.tuwa.pc.data.HdFileEditor;
 import com.tuwa.pc.data.HdFileGenerator;
 import com.tuwa.pc.data.HdFileParser;
+import com.tuwa.pc.data.LayerComposer;
 import com.tuwa.pc.data.Mp3Extractor;
 import com.tuwa.pc.data.TcFileGenerator;
 import com.tuwa.pc.data.TxtToHdConverter;
@@ -25,6 +26,7 @@ import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
 import javafx.scene.control.TitledPane;
 import javafx.scene.image.WritableImage;
+import javafx.scene.image.ImageView;
 import javafx.scene.image.PixelWriter;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
@@ -38,6 +40,7 @@ import javafx.scene.text.Text;
 import javafx.stage.FileChooser;
 import javafx.stage.Stage;
 
+import javax.imageio.ImageIO;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -67,6 +70,7 @@ public final class FileInspector {
     private static final double EINK_FONT = 16 * SCALE;
     private static final int EINK_MAX_LINES = 13;
     private static final Pattern IMG_SRC = Pattern.compile("<img[^>]*src=\"entry://([^\"]+)\"");
+    private static final Pattern IMG_NODE = Pattern.compile("<img\\s+([^>]*)src=\"entry://([^\"]+)\"");
     private static final Pattern TEXT_NODE = Pattern.compile("<text\\s+([^>]*)>([^<]*)</text>");
 
     private final Stage stage;
@@ -74,6 +78,7 @@ public final class FileInspector {
     private final String ext;
     private final Runnable onChanged;
     private final Stage owner;
+    private final File booksDir;
 
     private HdFileParser.HdFile hd;
     private BinTcFileParser.BinTcFile bin;
@@ -91,9 +96,10 @@ public final class FileInspector {
     private final List<TextField> metaFields = new ArrayList<TextField>();
     private final List<TextField> poemFields = new ArrayList<TextField>();
 
-    public FileInspector(Stage owner, File file, Runnable onChanged) {
+    public FileInspector(Stage owner, File file, File booksDir, Runnable onChanged) {
         this.owner = owner;
         this.file = file;
+        this.booksDir = booksDir;
         this.onChanged = onChanged;
         this.ext = file.getName().contains(".")
                 ? file.getName().substring(file.getName().lastIndexOf('.') + 1).toLowerCase(Locale.ROOT)
@@ -124,7 +130,7 @@ public final class FileInspector {
         Button refreshBtn = new Button("重新解析");
         refreshBtn.setOnAction(e -> parse());
         Button genBtn = new Button("生成新文件…");
-        genBtn.setOnAction(e -> showGenerateDialog());
+        genBtn.setOnAction(e -> CustomBookDialog.show(stage, booksDir, onChanged));
         Button closeBtn = new Button("关闭");
         closeBtn.setOnAction(e -> stage.close());
         HBox top = new HBox(10, title, refreshBtn, genBtn, closeBtn);
@@ -199,11 +205,15 @@ public final class FileInspector {
                 items.add("[" + type + "] " + p.toString());
             }
             itemList.getItems().setAll(items);
+            int audioCount = 0;
+            for (HdFileParser.HdPoem p : hd.getPoems()) {
+                if (p.getImgSize() > 0 || p.getWordAudioSize() > 0 || p.getExampleAudioSize() > 0) audioCount++;
+            }
             status.setText(String.format(Locale.ROOT,
-                    "书号=%d · 版本 %d.%d.%d.%d · 分组=%d · 元数据=%d · 文件=%d B · 密钥=%s",
+                    "书号=%d · 版本 %d.%d.%d.%d · 分组=%d · 元数据=%d · 图片=%d · 音频=%d · 文件=%d B · 密钥=%s",
                     hd.getHeader().getFileId(), hd.getHeader().getVersionMajor(), hd.getHeader().getVersionMinor(),
                     hd.getHeader().getVersionBuild(), hd.getHeader().getVersionRev(), hd.getTotalPoems(),
-                    hd.getMetadata().size(), hd.getFileSize(), keyText(hd.getCryptoKey())));
+                    hd.getMetadata().size(), hd.getImages().size(), audioCount, hd.getFileSize(), keyText(hd.getCryptoKey())));
             renderMetaPanel();
             if (!items.isEmpty()) itemList.getSelectionModel().select(0);
             else renderEmpty();
@@ -222,9 +232,10 @@ public final class FileInspector {
             }
             itemList.getItems().setAll(items);
             status.setText(String.format(Locale.ROOT,
-                    "文件=%d B · 段=%d · 页=%d · 图片块=%d · 音频块=%d · 资源=%d B",
+                    "文件=%d B · 段=%d · 页=%d · 图片块=%d（卡片 %d） · 音频块=%d · 资源=%d B",
                     bin.getFileSize(), bin.getSegments().size(), bin.getPages().size(),
-                    bin.getCardBlocks().size(), bin.getAudioList().size(), bin.getResourceSize()));
+                    bin.getImageBlocks().size(), bin.getCardBlocks().size(),
+                    bin.getAudioList().size(), bin.getResourceSize()));
             detailBox.getChildren().setAll(new Label("TC/BIN 为二进制容器：预览模拟设备显示，文字不可直接回写。"));
             if (!items.isEmpty()) itemList.getSelectionModel().select(0);
             else renderEmpty();
@@ -379,6 +390,7 @@ public final class FileInspector {
         Canvas canvas = deviceCanvas();
         GraphicsContext g = canvas.getGraphicsContext2D();
         drawPaper(g);
+        drawImages(g, poem.getImages());
         String type = poem.getContentType();
         if ("word".equals(type)) {
             drawCentered(g, poem.getWord(), 44, 26 * SCALE, FontWeight.BOLD);
@@ -430,6 +442,7 @@ public final class FileInspector {
         box.getChildren().add(audioButtons(
                 hd.audioBlock(poem.getImgOffset(), poem.getImgSize()),
                 "audio_" + (index + 1)));
+        box.getChildren().add(imageSection(poem.getImages(), "hd_" + (index + 1)));
 
         // 可编辑文本块
         box.getChildren().add(new Label("可编辑文本块（改完点「应用并另存新 .hd」）："));
@@ -506,13 +519,8 @@ public final class FileInspector {
         GraphicsContext g = canvas.getGraphicsContext2D();
         drawPaper(g);
 
-        // 背景图：按 XML <img src> 决定用哪张 1bpp 位图
-        byte[] bg = chooseTcBackground(page);
-        BinTcFileParser.Bitmap bitmap = BinTcFileParser.decodeBitmap(bg);
-        if (bitmap != null) {
-            WritableImage img = toImage(bitmap);
-            g.drawImage(img, 4 * SCALE, 0, bitmap.getWidth() * SCALE, bitmap.getHeight() * SCALE);
-        }
+        // 图片层：按页面 XML 的 <img x/y/w/h src> 逐张叠加 1bpp 位图
+        BinTcFileParser.Bitmap bitmap = drawTcImages(g, page);
 
         // 文字层：按 XML 的 x/y/fontSize 等比叠加（与安卓 showBinContent 一致）
         Matcher tm = TEXT_NODE.matcher(page.getXml() == null ? "" : page.getXml());
@@ -546,6 +554,7 @@ public final class FileInspector {
         byte[] audio = page.getAudioData();
         if (audio == null && bin.getAudioList().size() > index) audio = bin.getAudioList().get(index);
         box.getChildren().add(audioButtons(audio, "tc_page_" + (index + 1)));
+        box.getChildren().add(imageSection(pageImageBlocks(page), "tc_" + (index + 1)));
         box.getChildren().add(new Label("提示：TC/BIN 的文字写在页面 XML 中，请用「生成新文件」重建容器来修改内容。"));
 
         Button playAll = new Button("导出全部音频为 MP3…");
@@ -553,6 +562,52 @@ public final class FileInspector {
         box.getChildren().add(playAll);
 
         detailBox.getChildren().setAll(box);
+    }
+
+    /** 收集页面 XML 引用的全部图片块（去重）。 */
+    private List<byte[]> pageImageBlocks(BinTcFileParser.Page page) {
+        List<byte[]> out = new ArrayList<byte[]>();
+        String xml = page.getXml() == null ? "" : page.getXml();
+        Matcher m = IMG_NODE.matcher(xml);
+        while (m.find()) {
+            String src = m.group(2);
+            byte[] block = bin.getImageMap().get(src);
+            if (block == null) {
+                if ("front.png".equals(src)) block = page.getFrontImage();
+                else if ("back.png".equals(src)) block = page.getBackImage();
+            }
+            if (block != null && BinTcFileParser.isBitmapBlock(block) && !out.contains(block)) out.add(block);
+        }
+        if (out.isEmpty()) {
+            if (page.getFrontImage() != null) out.add(page.getFrontImage());
+            if (page.getBackImage() != null) out.add(page.getBackImage());
+        }
+        return out;
+    }
+
+    /** 按 XML 位置属性绘制页面中的全部图片，返回第一张用于状态说明。 */
+    private BinTcFileParser.Bitmap drawTcImages(GraphicsContext g, BinTcFileParser.Page page) {
+        BinTcFileParser.Bitmap first = null;
+        String xml = page.getXml() == null ? "" : page.getXml();
+        Matcher m = IMG_NODE.matcher(xml);
+        while (m.find()) {
+            String attrs = m.group(1);
+            String src = m.group(2);
+            byte[] block = bin.getImageMap().get(src);
+            if (block == null) {
+                if ("front.png".equals(src)) block = page.getFrontImage();
+                else if ("back.png".equals(src)) block = page.getBackImage();
+            }
+            BinTcFileParser.Bitmap b = BinTcFileParser.decodeBitmap(block);
+            if (b == null) continue;
+            if (first == null) first = b;
+            int x = BinTcFileParser.attrInt(attrs, "x", 4);
+            int y = BinTcFileParser.attrInt(attrs, "y", 0);
+            int w = BinTcFileParser.attrInt(attrs, "w", b.getWidth());
+            int h = BinTcFileParser.attrInt(attrs, "h", b.getHeight());
+            g.drawImage(toImage(b), x * SCALE, y * SCALE, w * SCALE, h * SCALE);
+        }
+        return first;
     }
 
     private byte[] chooseTcBackground(BinTcFileParser.Page page) {
@@ -651,6 +706,72 @@ public final class FileInspector {
             y += lineH;
         }
         return y;
+    }
+
+    private static void saveBitmapPng(byte[] block, File out) throws Exception {
+        BinTcFileParser.Bitmap b = BinTcFileParser.decodeBitmap(block);
+        if (b == null) throw new IllegalArgumentException("不是有效的 1bpp 位图块");
+        java.awt.image.BufferedImage bi = new java.awt.image.BufferedImage(
+                b.getWidth(), b.getHeight(), java.awt.image.BufferedImage.TYPE_INT_ARGB);
+        int[] px = b.getArgb();
+        for (int y = 0; y < b.getHeight(); y++) {
+            for (int x = 0; x < b.getWidth(); x++) bi.setRGB(x, y, px[y * b.getWidth() + x]);
+        }
+        ImageIO.write(bi, "png", out);
+    }
+
+    /** 把内嵌 1bpp 位图铺到墨水屏画布底层（按画布等比缩放）。 */
+    private void drawImages(GraphicsContext g, List<byte[]> blocks) {
+        if (blocks == null || blocks.isEmpty()) return;
+        for (byte[] block : blocks) {
+            BinTcFileParser.Bitmap b = BinTcFileParser.decodeBitmap(block);
+            if (b == null) continue;
+            double fit = Math.min((CANVAS_W * SCALE) / b.getWidth(), (CANVAS_H * SCALE) / b.getHeight());
+            double x = (CANVAS_W * SCALE - b.getWidth() * fit) / 2;
+            g.drawImage(toImage(b), x, 0, b.getWidth() * fit, b.getHeight() * fit);
+        }
+    }
+
+    /** 详情页的图片缩略图与导出按钮。 */
+    private Node imageSection(List<byte[]> blocks, String base) {
+        VBox box = new VBox(6);
+        if (blocks == null || blocks.isEmpty()) return box;
+        box.getChildren().add(new Label("内嵌图片（" + blocks.size() + " 张）："));
+        HBox row = new HBox(8);
+        for (int i = 0; i < blocks.size(); i++) {
+            final int idx = i;
+            final byte[] block = blocks.get(i);
+            BinTcFileParser.Bitmap b = BinTcFileParser.decodeBitmap(block);
+            if (b == null) continue;
+            ImageView iv = new ImageView(toImage(b));
+            iv.setFitWidth(58);
+            iv.setFitHeight(86);
+            iv.setPreserveRatio(true);
+            iv.setStyle("-fx-border-color: #C8C4B4;");
+            Button save = new Button("导出");
+            save.setOnAction(e -> exportImage(block, base + "_" + (idx + 1) + ".png"));
+            VBox cell = new VBox(4, iv, save);
+            cell.setAlignment(Pos.CENTER);
+            row.getChildren().add(cell);
+        }
+        box.getChildren().add(row);
+        return box;
+    }
+
+    private void exportImage(byte[] block, String suggested) {
+        FileChooser fc = new FileChooser();
+        fc.setTitle("导出图片为 PNG");
+        fc.setInitialDirectory(file.getParentFile());
+        fc.setInitialFileName(suggested);
+        fc.getExtensionFilters().add(new FileChooser.ExtensionFilter("PNG", "*.png"));
+        File out = fc.showSaveDialog(stage);
+        if (out == null) return;
+        try {
+            saveBitmapPng(block, out);
+            status.setText("已导出图片：" + out.getAbsolutePath());
+        } catch (Exception e) {
+            alert("导出失败", e.getMessage());
+        }
     }
 
     private WritableImage toImage(BinTcFileParser.Bitmap b) {

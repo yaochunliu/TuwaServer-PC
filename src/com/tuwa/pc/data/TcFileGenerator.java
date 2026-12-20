@@ -157,7 +157,8 @@ public final class TcFileGenerator {
         return ditherAndPack(scaled, BITMAP_W, BITMAP_H);
     }
 
-    private static byte[] packBitmap1bpp(byte[] pixels) {
+    /** 给 232×344 的 1bpp 像素加 8B 头，生成 TC/HD 内嵌位图块。 */
+    public static byte[] packBitmap1bpp(byte[] pixels) {
         ByteBuffer h = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
         h.putShort((short) BITMAP_W);
         h.putShort((short) BITMAP_H);

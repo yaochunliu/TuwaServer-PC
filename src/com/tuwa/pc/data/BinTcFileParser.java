@@ -35,6 +35,8 @@ public final class BinTcFileParser {
     private long hash1, hash2;
     private final List<byte[]> audioList = new ArrayList<byte[]>();
     private final List<byte[]> cardBlocks = new ArrayList<byte[]>();
+    /** 所有识别为 1bpp 位图的资源块（含 front/back/trumpet 与自定义图片）。 */
+    private final List<byte[]> imageBlocks = new ArrayList<byte[]>();
     private byte[] frontBlock, backBlock;
 
     public static String getLastError() { return lastError; }
@@ -106,7 +108,7 @@ public final class BinTcFileParser {
 
         return new BinTcFile(name, fileSize, hash1, hash2, segments, pages,
                 frontBlock != null ? 2 : 0, resourceSeg != null ? resourceSeg.getSize() : 0,
-                imageMap, audioList, cardBlocks);
+                imageMap, audioList, cardBlocks, imageBlocks);
     }
 
     private void parseResources() {
@@ -137,11 +139,14 @@ public final class BinTcFileParser {
             if (rSize <= 0 || abs < 0 || (long) abs + rSize > fileSize) continue;
             if (rSize >= 3 && data[abs] == 'I' && data[abs + 1] == 'D' && data[abs + 2] == '3') {
                 audioList.add(Arrays.copyOfRange(data, abs, abs + rSize));
-            } else if (rSize == 9984) {
+            } else {
                 byte[] imgBlock = Arrays.copyOfRange(data, abs, abs + rSize);
-                cardBlocks.add(imgBlock);
-                if (i == frontIdx) frontBlock = imgBlock;
-                else if (i == backIdx) backBlock = imgBlock;
+                if (isBitmapBlock(imgBlock)) imageBlocks.add(imgBlock);
+                if (rSize == 9984) {
+                    cardBlocks.add(imgBlock);
+                    if (i == frontIdx) frontBlock = imgBlock;
+                    else if (i == backIdx) backBlock = imgBlock;
+                }
             }
         }
     }
@@ -253,14 +258,22 @@ public final class BinTcFileParser {
         public int[] getArgb() { return argb; }
     }
 
-    /** 解析 8B 头 + 1bpp 像素块。 */
-    public static Bitmap decodeBitmap(byte[] blk) {
-        if (blk == null || blk.length < 8) return null;
+    /** 判定 8B 头 + 1bpp 像素块是否合法（与 HD 解析器同口径）。 */
+    public static boolean isBitmapBlock(byte[] blk) {
+        if (blk == null || blk.length < 16) return false;
         int w = (blk[0] & 255) | ((blk[1] & 255) << 8);
         int h = (blk[2] & 255) | ((blk[3] & 255) << 8);
-        if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return null;
+        if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return false;
         int stride = (w + 7) / 8;
-        if (blk.length < 8 + stride * h) return null;
+        return (long) 8 + (long) stride * h <= blk.length;
+    }
+
+    /** 解析 8B 头 + 1bpp 像素块。 */
+    public static Bitmap decodeBitmap(byte[] blk) {
+        if (!isBitmapBlock(blk)) return null;
+        int w = (blk[0] & 255) | ((blk[1] & 255) << 8);
+        int h = (blk[2] & 255) | ((blk[3] & 255) << 8);
+        int stride = (w + 7) / 8;
         int[] px = new int[w * h];
         for (int y = 0; y < h; y++) {
             for (int x = 0; x < w; x++) {
@@ -330,14 +343,17 @@ public final class BinTcFileParser {
         private final Map<String, byte[]> imageMap;
         private final List<byte[]> audioList;
         private final List<byte[]> cardBlocks;
+        private final List<byte[]> imageBlocks;
 
         public BinTcFile(String fileName, int fileSize, long hash1, long hash2,
                          List<Segment> segments, List<Page> pages, int imageCount, int resourceSize,
-                         Map<String, byte[]> imageMap, List<byte[]> audioList, List<byte[]> cardBlocks) {
+                         Map<String, byte[]> imageMap, List<byte[]> audioList, List<byte[]> cardBlocks,
+                         List<byte[]> imageBlocks) {
             this.fileName = fileName; this.fileSize = fileSize; this.hash1 = hash1; this.hash2 = hash2;
             this.segments = segments; this.pages = pages; this.imageCount = imageCount;
             this.resourceSize = resourceSize; this.imageMap = imageMap;
             this.audioList = audioList; this.cardBlocks = cardBlocks;
+            this.imageBlocks = imageBlocks == null ? new ArrayList<byte[]>() : imageBlocks;
         }
         public String getFileName() { return fileName; }
         public int getFileSize() { return fileSize; }
@@ -350,5 +366,6 @@ public final class BinTcFileParser {
         public Map<String, byte[]> getImageMap() { return imageMap; }
         public List<byte[]> getAudioList() { return audioList; }
         public List<byte[]> getCardBlocks() { return cardBlocks; }
+        public List<byte[]> getImageBlocks() { return imageBlocks; }
     }
 }
