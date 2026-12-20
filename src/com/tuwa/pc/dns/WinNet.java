@@ -121,9 +121,11 @@ public final class WinNet {
         if (!isWindows()) return null;
         String dnsRule = "TuwaServer-DNS53", httpRule = "TuwaServer-HTTP80";
         String blockRule = "TuwaServer-ProxyBlock80";
+        String subnetRule = "TuwaServer-ProxyBlock80Subnet";
         runCapture("netsh", "advfirewall", "firewall", "delete", "rule", "name=" + dnsRule);
         runCapture("netsh", "advfirewall", "firewall", "delete", "rule", "name=" + httpRule);
         runCapture("netsh", "advfirewall", "firewall", "delete", "rule", "name=" + blockRule);
+        runCapture("netsh", "advfirewall", "firewall", "delete", "rule", "name=" + subnetRule);
         runCapture("netsh", "advfirewall", "firewall", "add", "rule", "name=" + dnsRule,
                 "dir=in", "action=allow", "protocol=UDP", "localport=53");
         int c1 = lastExitCode;
@@ -146,6 +148,21 @@ public final class WinNet {
             // 找不到网卡名时不冒险全局阻断，仅记警告；最小帧长修复仍可独立生效
             lastError = "未找到热点网卡 " + hotspotIp + "，跳过公网 80 阻断规则";
         }
+        // 【v2.12.1】ICS/NAT 会把热点网卡的包从物理网卡发出，按“接口”匹配可能漏掉，
+        // 真实 SYN-ACK 到达设备后打掉伪造连接。再按“热点网段源 IP”补一条阻断，
+        // 只匹配 192.168.137.x，不影响本机自身上网（本机源 IP 不在该网段）。
+        if (hotspotIp != null && !hotspotIp.isEmpty()) {
+            int dot = hotspotIp.lastIndexOf('.');
+            String subnet = dot > 0 ? hotspotIp.substring(0, dot) + ".0/255.255.255.0" : null;
+            if (subnet != null) {
+                runCapture("netsh", "advfirewall", "firewall", "add", "rule", "name=" + subnetRule,
+                        "dir=out", "action=block", "protocol=TCP", "remoteport=80",
+                        "localip=" + subnet);
+                if (lastExitCode != 0) {
+                    lastError = "热点网段出站 80 阻断规则添加失败: " + lastOutput;
+                }
+            }
+        }
         if (c1 != 0 || c2 != 0) {
             return "netsh 防火墙规则添加失败（退出码 " + c1 + "/" + c2 + "），请手动放行 UDP 53 和 TCP 80 入站";
         }
@@ -158,6 +175,7 @@ public final class WinNet {
         runCapture("netsh", "advfirewall", "firewall", "delete", "rule", "name=TuwaServer-DNS53");
         runCapture("netsh", "advfirewall", "firewall", "delete", "rule", "name=TuwaServer-HTTP80");
         runCapture("netsh", "advfirewall", "firewall", "delete", "rule", "name=TuwaServer-ProxyBlock80");
+        runCapture("netsh", "advfirewall", "firewall", "delete", "rule", "name=TuwaServer-ProxyBlock80Subnet");
     }
 
     /**

@@ -14,17 +14,15 @@ import javafx.application.Platform;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.geometry.Insets;
-import javafx.geometry.Orientation;
 import javafx.geometry.Pos;
 import javafx.scene.Scene;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
 import javafx.scene.control.CheckBox;
-import javafx.scene.control.ChoiceDialog;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
-import javafx.scene.control.SplitPane;
+import javafx.scene.control.TitledPane;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
 import javafx.scene.control.TableColumn;
@@ -59,7 +57,7 @@ import com.tuwa.pc.server.TuwaHttpServer;
  */
 public class MainApp extends Application {
 
-    public static final String VERSION = "2.12";
+    public static final String VERSION = "2.12.1";
 
     private File dataDir;
     private File booksDir;
@@ -77,6 +75,7 @@ public class MainApp extends Application {
     private TreeItem<BookRow> bookTreeRoot;
     private ListView<String> deviceList;
     private DevicePane devicePane;
+    private TransferPane transferPane;
     private TextField snField;
     private TextField hotspotIpField;
     private TextField httpPortField;
@@ -252,13 +251,11 @@ public class MainApp extends Application {
         bookTree.setPrefHeight(220);
         VBox.setVgrow(bookTree, javafx.scene.layout.Priority.ALWAYS);
 
-        // 【v2.12】传资源能力直接嵌入书目管理，不再单独开标签页
-        final TransferPane transferPane = new TransferPane(stage, booksDir, this::log, this::refreshBooks);
+        // 【v2.12.1】传资源能力直接嵌入书目管理，上下共用一套工具栏与设备选择
+        transferPane = new TransferPane(stage, booksDir, this::log, this::refreshBooks);
 
-        HBox btns = new HBox(8);
-        Button chooseBtn = new Button("选择资源文件…");
-        chooseBtn.setOnAction(e -> transferPane.chooseFilesPublic());
-        Button pushBtn = new Button("推送到学习机");
+        HBox libBtns = new HBox(8);
+        Button pushBtn = new Button("推送选中书籍");
         pushBtn.setStyle("-fx-base: #1976D2; -fx-text-fill: white; -fx-font-weight: bold;");
         pushBtn.setOnAction(e -> pushSelected());
         Button pushAllBtn = new Button("一键推送全部");
@@ -270,7 +267,11 @@ public class MainApp extends Application {
         Button inspectBtn = new Button("解析预览 (双击书籍)");
         inspectBtn.setStyle("-fx-base: #E3F2FD;");
         inspectBtn.setOnAction(e -> openInspector(stage));
-        btns.getChildren().addAll(chooseBtn, pushBtn, pushAllBtn, delBtn, inspectBtn, refreshBtn);
+        libBtns.getChildren().addAll(pushBtn, pushAllBtn, delBtn, inspectBtn, refreshBtn);
+
+        // 导入队列按钮（选择资源文件/移除/清空）是唯一的，不再出现第二份
+        HBox importBtns = new HBox(8);
+        importBtns.getChildren().add(transferPane.getToolbar());
 
         // 双击书籍/资源文件 → 文件解析界面（模拟墨水屏显示 + 编辑 + 生成）
         bookTree.setOnMouseClicked(e -> {
@@ -280,21 +281,21 @@ public class MainApp extends Application {
         });
 
         Label tip = new Label("提示：书籍按原始的多级文件夹（功能/学段/出版社组/出版社）分层显示。\n"
-                + "选中书或文件夹点「推送到学习机」，学习机联网后即可在待下载列表看到；不推送也能直接下载（兼容模式）。\n"
-                + "下方「一键传资源」支持 .txt 自动转 .hd、资源类型选择与推送；txt 电子书默认归为电子书分类。\n"
+                + "选中书或文件夹点「推送选中书籍」，学习机联网后即可在待下载列表看到；不推送也能直接下载（兼容模式）。\n"
+                + "新资源用上方「选择资源文件…」加入导入队列后点「导入并传新资源」，支持 .txt 自动转 .hd、资源类型选择与推送；"
+                + "txt 电子书默认归为电子书分类。两种推送共用同一目标设备 SN。\n"
                 + "书籍目录: " + booksDir.getAbsolutePath());
         tip.setStyle("-fx-text-fill: #666;");
 
         VBox top = new VBox(8);
-        top.getChildren().addAll(bookTree, btns, tip);
+        top.getChildren().addAll(bookTree, libBtns, importBtns);
         VBox.setVgrow(bookTree, javafx.scene.layout.Priority.ALWAYS);
 
-        SplitPane split = new SplitPane();
-        split.setOrientation(Orientation.VERTICAL);
-        split.getItems().addAll(top, transferPane.getNode());
-        split.setDividerPositions(0.52);
-        VBox.setVgrow(split, javafx.scene.layout.Priority.ALWAYS);
-        box.getChildren().add(split);
+        TitledPane importPane = new TitledPane("导入新资源（.txt / .hd / .tc / .bin）", transferPane.getNode());
+        importPane.setExpanded(true);
+        VBox.setVgrow(importPane, javafx.scene.layout.Priority.ALWAYS);
+
+        box.getChildren().addAll(top, importPane);
         return box;
     }
 
@@ -391,14 +392,12 @@ public class MainApp extends Application {
             showAlert("提示", "还没有已连接的设备。请先让学习机连接并请求一次服务，再推送。");
             return;
         }
-        // 用 ChoiceDialog 选一台设备（ simplicity：默认第一个 / 用户可改）
-        javafx.scene.control.ChoiceDialog<String> dlg = new javafx.scene.control.ChoiceDialog<>(sns.get(0), sns);
-        dlg.setTitle("推送到学习机");
-        dlg.setHeaderText("选择目标设备");
-        dlg.setContentText("设备 SN:");
-        Optional<String> picked = dlg.showAndWait();
-        if (!picked.isPresent()) return;
-        String sn = picked.get();
+        // 【v2.12.1】与导入队列共用同一目标设备 SN，不再弹第二次设备选择
+        String sn = transferPane != null ? transferPane.getDeviceSn() : "";
+        if (sn.isEmpty() || !sns.contains(sn)) {
+            if (!sn.isEmpty()) log("目标设备 SN「" + sn + "」不在已连接设备列表中，改用 " + sns.get(0));
+            sn = sns.get(0);
+        }
         int n = 0;
         for (Book b : books) {
             if (b.bookId <= 0) continue;
@@ -758,7 +757,7 @@ public class MainApp extends Application {
         log("=== 服务已启动 ===");
         log("HTTP: 0.0.0.0:" + httpPort);
         if (dnsOk) {
-            log("版本: v" + VERSION + "（DNS 劫持 + TCP 透明代理 + 书目管理集成传资源 + txt转hd + 资源类型选择 + 墨水屏预览/编辑）");
+            log("版本: v" + VERSION + "（DNS 劫持 + TCP 透明代理 + 书目管理集成传资源 + txt转hd + 资源类型选择 + 墨水屏预览/编辑 + 纯文本电子书预览 + 劫持稳定性修复）");
             log("DNS 模式: " + (universal ? "万能劫持（所有域名 → " + p.getHotspotIp() + "）" : "白名单劫持（仅途蛙/NTP 域名）"));
             log("DNS:  " + dnsServer.bindAddresses() + " （UDP）");
             log("DNS:  " + dnsServer.tcpBindAddresses() + " （TCP）");

@@ -7,6 +7,7 @@ import com.tuwa.pc.data.HdFileGenerator;
 import com.tuwa.pc.data.HdFileParser;
 import com.tuwa.pc.data.Mp3Extractor;
 import com.tuwa.pc.data.TcFileGenerator;
+import com.tuwa.pc.data.TxtToHdConverter;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.Node;
@@ -63,6 +64,8 @@ public final class FileInspector {
     private static final int CANVAS_W = 232;
     private static final int CANVAS_H = 344;
     private static final double SCALE = 2.0;
+    private static final double EINK_FONT = 16 * SCALE;
+    private static final int EINK_MAX_LINES = 13;
     private static final Pattern IMG_SRC = Pattern.compile("<img[^>]*src=\"entry://([^\"]+)\"");
     private static final Pattern TEXT_NODE = Pattern.compile("<text\\s+([^>]*)>([^<]*)</text>");
 
@@ -75,6 +78,11 @@ public final class FileInspector {
     private HdFileParser.HdFile hd;
     private BinTcFileParser.BinTcFile bin;
     private HdFileEditor editor;
+
+    /** 官方电子书 .hd 是 UTF-8/GBK 纯文本，不是 TLV 容器，单独走分页预览。 */
+    private String plainText = "";
+    private final List<List<String>> plainPages = new ArrayList<List<String>>();
+    private TextArea plainEditor;
 
     private final ListView<String> itemList = new ListView<String>();
     private final VBox previewBox = new VBox(8);
@@ -107,7 +115,11 @@ public final class FileInspector {
         root.setPadding(new Insets(10));
 
         // 顶部信息 + 工具栏
-        Label title = new Label("📄 " + file.getName() + " · " + (ext.equalsIgnoreCase("hd") ? "古诗文/单词容器" : "TC 音乐/知识卡片"));
+        String kind = "TC 音乐/知识卡片";
+        if (ext.equalsIgnoreCase("hd")) {
+            kind = TxtToHdConverter.isPlainTextHd(file) ? "电子书（纯文本）" : "古诗文/单词容器";
+        }
+        Label title = new Label("📄 " + file.getName() + " · " + kind);
         title.setStyle("-fx-font-size: 15px; -fx-font-weight: bold; -fx-text-fill: #2C5F8A;");
         Button refreshBtn = new Button("重新解析");
         refreshBtn.setOnAction(e -> parse());
@@ -163,11 +175,17 @@ public final class FileInspector {
     private void parse() {
         metaFields.clear();
         poemFields.clear();
+        plainText = "";
+        plainPages.clear();
         hd = null;
         bin = null;
         editor = null;
 
         if (ext.equals("hd")) {
+            if (TxtToHdConverter.isPlainTextHd(file)) {
+                parsePlainEbook();
+                return;
+            }
             hd = HdFileParser.parse(file);
             if (hd == null) {
                 alert("HD 解析失败", HdFileParser.getLastError());
@@ -217,12 +235,135 @@ public final class FileInspector {
         }
     }
 
+    // ------------------------------------------------------------------ 纯文本电子书
+    /** 官方电子书 .hd：UTF-8 纯文本，按墨水屏一屏行数分页显示。 */
+    private void parsePlainEbook() {
+        plainText = "";
+        plainPages.clear();
+        try {
+            plainText = TxtToHdConverter.readPlainText(file);
+        } catch (Exception e) {
+            alert("读取失败", e.getMessage());
+            status.setText("读取失败：" + e.getMessage());
+            renderEmpty();
+            return;
+        }
+        plainPages.addAll(paginatePlainText(plainText));
+        List<String> items = new ArrayList<String>();
+        for (int i = 0; i < plainPages.size(); i++) {
+            List<String> lines = plainPages.get(i);
+            String first = lines.isEmpty() ? "" : lines.get(0);
+            items.add("第 " + (i + 1) + " 页 · " + abbreviate(first, 14));
+        }
+        itemList.getItems().setAll(items);
+        status.setText(String.format(Locale.ROOT,
+                "电子书（纯文本） · %d 字符 · %d 页 · %d 字节 · UTF-8",
+                plainText.length(), plainPages.size(), file.length()));
+        renderPlainDetail();
+        if (!items.isEmpty()) itemList.getSelectionModel().select(0);
+        else renderEmpty();
+    }
+
+    /** 按画布宽度折行，每 EINK_MAX_LINES 行一页。 */
+    private List<List<String>> paginatePlainText(String text) {
+        List<List<String>> pages = new ArrayList<List<String>>();
+        List<String> cur = new ArrayList<String>();
+        Text helper = new Text();
+        helper.setFont(Font.font(EINK_FONT));
+        double maxW = CANVAS_W * SCALE - 48;
+        String[] logical = text.split("\\n", -1);
+        for (String raw : logical) {
+            String line = raw.endsWith("\r") ? raw.substring(0, raw.length() - 1) : raw;
+            if (line.isEmpty()) {
+                cur.add("");
+                if (cur.size() >= EINK_MAX_LINES) { pages.add(cur); cur = new ArrayList<String>(); }
+                continue;
+            }
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < line.length(); i++) {
+                char ch = line.charAt(i);
+                helper.setText(sb.toString() + ch);
+                if (helper.getLayoutBounds().getWidth() > maxW && sb.length() > 0) {
+                    cur.add(sb.toString());
+                    if (cur.size() >= EINK_MAX_LINES) { pages.add(cur); cur = new ArrayList<String>(); }
+                    sb.setLength(0);
+                }
+                sb.append(ch);
+            }
+            if (sb.length() > 0) {
+                cur.add(sb.toString());
+                if (cur.size() >= EINK_MAX_LINES) { pages.add(cur); cur = new ArrayList<String>(); }
+            }
+        }
+        if (!cur.isEmpty() || pages.isEmpty()) pages.add(cur);
+        return pages;
+    }
+
+    private void renderPlainPage(int index) {
+        if (index < 0 || index >= plainPages.size()) return;
+        Canvas canvas = deviceCanvas();
+        GraphicsContext g = canvas.getGraphicsContext2D();
+        drawPaper(g);
+        g.setFill(Color.BLACK);
+        g.setFont(Font.font(EINK_FONT));
+        int y = 44;
+        int step = (int) Math.round(EINK_FONT * 1.42);
+        for (String line : plainPages.get(index)) {
+            if (y > CANVAS_H * SCALE - 28) break;
+            g.fillText(line, 24, y);
+            y += step;
+        }
+        previewBox.getChildren().setAll(deviceFrame(canvas,
+                "墨水屏模拟 · 电子书 第 " + (index + 1) + "/" + plainPages.size() + " 页"));
+    }
+
+    private void renderPlainDetail() {
+        VBox box = new VBox(8);
+        box.getChildren().add(sectionHeader("电子书正文（纯文本 .hd）"));
+        plainEditor = new TextArea(plainText);
+        plainEditor.setPrefRowCount(16);
+        plainEditor.setWrapText(true);
+        box.getChildren().add(plainEditor);
+        Button saveBtn = new Button("应用修改并另存新 .hd");
+        saveBtn.setOnAction(e -> savePlainEbook());
+        box.getChildren().add(saveBtn);
+        box.getChildren().add(new Label("说明：官方电子书 .hd 是 UTF-8 纯文本，不是二进制 TLV 容器。"
+                + "改完另存后可直接重新传书。"));
+        detailBox.getChildren().setAll(box);
+    }
+
+    private void savePlainEbook() {
+        if (plainEditor == null) return;
+        FileChooser fc = new FileChooser();
+        fc.setTitle("另存为新的电子书 .hd 文件");
+        fc.setInitialDirectory(file.getParentFile());
+        fc.setInitialFileName(file.getName().replaceAll("\\.hd$", "") + "_edited.hd");
+        fc.getExtensionFilters().add(new FileChooser.ExtensionFilter("电子书 HD（纯文本）", "*.hd"));
+        File out = fc.showSaveDialog(stage);
+        if (out == null) return;
+        try {
+            TxtToHdConverter.writePlainText(out, plainEditor.getText());
+            status.setText("已另存：" + out.getAbsolutePath() + "（UTF-8 纯文本，无 BOM）");
+            if (onChanged != null) onChanged.run();
+            showInfo("完成", "已生成新电子书：\n" + out.getAbsolutePath());
+        } catch (Exception e) {
+            alert("保存失败", e.getMessage());
+        }
+    }
+
+    private static String abbreviate(String s, int max) {
+        if (s == null) return "";
+        return s.length() <= max ? s : s.substring(0, max) + "…";
+    }
+
     private void renderEmpty() {
         previewBox.getChildren().setAll(new Label("（无内容）"));
     }
 
     private void renderItem(int index) {
-        if (hd != null) {
+        if (!plainPages.isEmpty()) {
+            renderPlainPage(index);
+        } else if (hd != null) {
             renderHdItem(index);
         } else if (bin != null) {
             renderTcItem(index);

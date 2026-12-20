@@ -45,6 +45,55 @@ public final class TxtToHdConverter {
         return bookIdFromName(txt.getName());
     }
 
+    /**
+     * 判断 .hd 是否为官方“电子书”格式的 UTF-8/GBK 纯文本。
+     * 二进制 TLV .hd（古诗文/单词容器）开头有 NUL 与大量控制字节，会被排除。
+     */
+    public static boolean isPlainTextHd(File file) {
+        if (file == null || !file.isFile()) return false;
+        byte[] bytes;
+        try {
+            bytes = Files.readAllBytes(file.toPath());
+        } catch (Exception e) {
+            return false;
+        }
+        if (bytes.length == 0) return false;
+        int head = Math.min(40, bytes.length);
+        for (int i = 0; i < head; i++) {
+            if (bytes[i] == 0) return false;
+        }
+        String text;
+        try {
+            text = decode(bytes);
+        } catch (Exception e) {
+            return false;
+        }
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == 0 || (c < 0x20 && c != '\n' && c != '\r' && c != '\t')) return false;
+        }
+        return !text.trim().isEmpty();
+    }
+
+    /** 读取电子书 .hd 的纯文本（UTF-8 优先，GBK 回退，统一换行）。 */
+    public static String readPlainText(File file) throws IOException {
+        if (file == null || !file.isFile()) throw new IOException("源文件不存在");
+        String text = decode(Files.readAllBytes(file.toPath()));
+        if (text.startsWith("\uFEFF")) text = text.substring(1);
+        return text.replace("\r\n", "\n").replace("\r", "\n");
+    }
+
+    /** 把编辑后的纯文本写回电子书 .hd（UTF-8，无 BOM）。 */
+    public static void writePlainText(File out, String text) throws IOException {
+        if (out == null) throw new IOException("输出路径为空");
+        if (text == null) text = "";
+        if (text.startsWith("\uFEFF")) text = text.substring(1);
+        text = text.replace("\r\n", "\n").replace("\r", "\n");
+        File parent = out.getParentFile();
+        if (parent != null) Files.createDirectories(parent.toPath());
+        Files.write(out.toPath(), text.getBytes(StandardCharsets.UTF_8));
+    }
+
     /** UTF-8 严格解码，失败回退 GBK。 */
     private static String decode(byte[] bytes) throws IOException {
         try {

@@ -70,6 +70,7 @@ typedef int     (*fn_compile)(pcap_t *, bpf_program_t *, const char *, int, unsi
 typedef int     (*fn_setfilter)(pcap_t *, bpf_program_t *);
 typedef int     (*fn_next_ex)(pcap_t *, pcap_pkthdr_t **, const u_char **);
 typedef int     (*fn_sendpacket)(pcap_t *, const u_char *, int);
+typedef int     (*fn_setbuff)(pcap_t *, int);
 typedef void    (*fn_close)(pcap_t *);
 typedef const char *(*fn_geterr)(pcap_t *);
 typedef int     (*fn_datalink)(pcap_t *);
@@ -81,6 +82,7 @@ static fn_compile    p_compile;
 static fn_setfilter  p_setfilter;
 static fn_next_ex    p_next_ex;
 static fn_sendpacket p_sendpacket;
+static fn_setbuff    p_setbuff;
 static fn_close      p_close;
 static fn_geterr     p_geterr;
 static fn_datalink   p_datalink;
@@ -146,6 +148,8 @@ static int load_pcap(void) {
     BIND(geterr,       "pcap_geterr")
     BIND(datalink,     "pcap_datalink")
 #undef BIND
+    /* 可选：加大内核抓包缓冲，降低热点网卡高负载时丢失第三次 ACK / HTTP 数据包的概率 */
+    p_setbuff = (fn_setbuff)GetProcAddress(h, "pcap_setbuff");
     return 1;
 }
 
@@ -197,6 +201,7 @@ typedef struct {
     int state;
     int fin_sent;
     int logged_req;         /* v2.10.2：每个连接只打印一次请求行，便于定位 */
+    int synack_retries;     /* v2.12.1：伪造 SYN-ACK 丢失时补发次数 */
     /* 后端 socket -> 127.0.0.1:80 */
     SOCKET backend;
     int backend_eof;
@@ -450,13 +455,22 @@ static void handle_tcp(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char *pkt) {
     if (has_syn && !has_ack) {
         c = tcp_find(ip + 12, sport, ip + 16, dport);
         if (c && c->state == ST_SYN_RCV) {
-            /* SYN 重传：重发 SYN-ACK（seq 必须是 ISN，不是 ISN+1） */
+            /* SYN 重传：重发 SYN-ACK（seq 必须是 ISN，不是 ISN+1）。
+               v2.12.1：更新发包 handle/MAC，避免同一 SYN 被多块网卡抓到时
+               一直从错误网卡回包，设备永远收不到 SYN-ACK。 */
+            c->handle = h;
+            memcpy(c->cli_mac, eth + 6, 6);
+            memcpy(c->gw_mac,  eth,     6);
+            c->cli_win = win;
             {
                 uint32_t saved = c->srv_seq;
                 c->srv_seq = c->srv_isn;
                 send_tcp_pkt(c->handle, c, 0x12, NULL, 0);
                 c->srv_seq = saved;
             }
+            if (!g_quiet)
+                printf("[TCP代理] 收到 SYN 重传，从当前抓包网卡重发 SYN-ACK\n");
+            fflush(stdout);
             LeaveCriticalSection(&g_tcp_cs);
             return;
         }
@@ -508,20 +522,27 @@ static void handle_tcp(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char *pkt) {
        后面的数据分支会一并处理。
        【v2.10.2】原来要求 pack 严格等于 srv_isn+1；若第三次纯 ACK 的抓包偶发丢失，
        后续带数据的 ACK 也会被卡在 SYN_RCV，请求永远不转发。改为 >= 并在数据分支补做握手。 */
-    if (c->state == ST_SYN_RCV && has_ack && !has_fin &&
-        pack >= c->srv_isn + 1) {
+    if (c->state == ST_SYN_RCV && has_ack && !has_fin) {
+        /* v2.12.1：不再要求 pack 严格等于本地 ISN+1。
+           真实服务器 SYN-ACK 竞争或第三次 ACK 抓包丢失时，设备回的 ACK 可能
+           对应另一 ISN；旧逻辑直接丢弃，表现为"日志有 SYN-ACK、没有请求"。
+           这里一律按已建立处理，并用本地发送基点初始化窗口，避免不可信的
+           pack 让 inflight 变成巨值、响应永远发不出去。 */
+        if (pack < c->srv_isn + 1 && !g_quiet) {
+            printf("[TCP代理] 兼容处理：握手 ACK=%u 低于本地 ISN+1=%u，按已建立继续\n",
+                   pack, c->srv_isn + 1);
+            fflush(stdout);
+        }
         c->state = ST_ESTAB;
-        /* SYN-ACK 已被客户端确认：初始化发送窗口基点，否则 inflight=srv_seq-0
-           会变成 ISN 量级的巨值，导致响应永远发不出去。 */
-        c->srv_ack = pack;
+        c->srv_ack = c->srv_seq;   /* = srv_isn+1 */
         tcp_connect_backend(c);
     }
 
     /* ---- 客户端数据：转发到后端，并回 ACK ---- */
     /* 【v2.10.2】第三次 ACK 没抓到时，带数据的 ACK 也要能完成握手 */
-    if (plen > 0 && c->state == ST_SYN_RCV && has_ack && pack >= c->srv_isn + 1) {
+    if (plen > 0 && c->state == ST_SYN_RCV && has_ack) {
         c->state = ST_ESTAB;
-        c->srv_ack = pack;
+        c->srv_ack = c->srv_seq;
         tcp_connect_backend(c);
     }
     if (plen > 0 && (c->state == ST_ESTAB || c->state == ST_CLI_FIN)) {
@@ -545,8 +566,16 @@ static void handle_tcp(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char *pkt) {
         c->state = ST_CLOSE;
     }
 
-    /* ---- 客户端 ACK：更新发送窗口 ---- */
-    if (has_ack) c->srv_ack = pack;
+    /* ---- 客户端 ACK：更新发送窗口 ----
+       只接受不低于本地 ISN+1 的序号；真实服务器应答竞争时设备可能确认
+       另一个 ISN，若直接覆盖会让 inflight=srv_seq-srv_ack 变成巨值，
+       伪造响应再也发不出去（表现为"握手完成但没有 HTTP 请求"）。 */
+    if (has_ack) {
+        uint32_t base = c->srv_isn + 1;
+        if (pack >= base && (uint32_t)(pack - base) < 0x40000000u) {
+            if (pack > c->srv_ack) c->srv_ack = pack;
+        }
+    }
 
     LeaveCriticalSection(&g_tcp_cs);
 }
@@ -658,6 +687,21 @@ static DWORD WINAPI tcp_pump(LPVOID param) {
                     c->fin_sent = 1;
                     c->state = ST_SERV_FIN;
                 }
+            }
+            /* v2.12.1：伪造 SYN-ACK 偶发丢失时补发，设备不必等重传超时。
+               只补发有限次数，避免设备已离线时日志刷屏。 */
+            if (c->state == ST_SYN_RCV && c->synack_retries < 4 &&
+                (GetTickCount() - c->last_ts) > 700) {
+                uint32_t saved = c->srv_seq;
+                c->srv_seq = c->srv_isn;
+                send_tcp_pkt(c->handle, c, 0x12, NULL, 0);
+                c->srv_seq = saved;
+                c->synack_retries++;
+                c->last_ts = GetTickCount();
+                if (!g_quiet)
+                    printf("[TCP代理] 未收到第三次 ACK，补发 SYN-ACK（第 %d 次）\n",
+                           c->synack_retries);
+                fflush(stdout);
             }
             LeaveCriticalSection(&g_tcp_cs);
         }
@@ -852,6 +896,8 @@ static DWORD WINAPI capture_thread(LPVOID param) {
         free(ctx);
         return 0;
     }
+    /* v2.12.1：4MB 内核缓冲，减少热点网卡瞬时流量导致的 ACK/请求丢包 */
+    if (p_setbuff) p_setbuff(handle, 4 * 1024 * 1024);
     dlink = p_datalink(handle);
     if (dlink != 1 && !g_quiet)
         printf("[警告] %s 链路类型 %d（非以太网），可能无法应答\n", ctx->desc, dlink);
@@ -930,7 +976,7 @@ int main(int argc, char **argv) {
     }
     if (!load_pcap()) { system("pause"); return 1; }
 
-    printf("=== DnsHijack 网卡层劫持引擎 v2.10.2（修复最小帧长/握手） ===\n");
+    printf("=== DnsHijack 网卡层劫持引擎 v2.12.1（SYN-ACK 补发 / ACK 兼容 / 抓包缓冲） ===\n");
     printf("DNS 应答 A 记录(热点IP): %s\n", g_hotspot_ip_str);
     printf("DNS 来源过滤: 只劫持 %d.%d.%d.x 网段查询\n",
            (g_hotspot_net3 >> 16) & 0xFF, (g_hotspot_net3 >> 8) & 0xFF, g_hotspot_net3 & 0xFF);

@@ -71,7 +71,8 @@ public class TransferPane {
     private final Button removeBtn = new Button("移除选中");
     private final Button clearBtn = new Button("清空列表");
     private final Button refreshDevBtn = new Button("刷新设备");
-    private final Button startBtn = new Button("开始传书");
+    private final Button startBtn = new Button("导入并传新资源");
+    private final HBox toolbar = new HBox(8);
 
     private static final Pattern DIGITS = Pattern.compile("(\\d+)");
 
@@ -115,12 +116,6 @@ public class TransferPane {
         table.setPrefHeight(220);
         VBox.setVgrow(table, Priority.ALWAYS);
 
-        HBox fileBar = new HBox(8);
-        addBtn.setOnAction(e -> chooseFiles());
-        removeBtn.setOnAction(e -> rows.removeAll(table.getSelectionModel().getSelectedItems()));
-        clearBtn.setOnAction(e -> rows.clear());
-        fileBar.getChildren().addAll(addBtn, removeBtn, clearBtn);
-
         // 设备 / 默认资源类型
         deviceCombo.setEditable(true);
         deviceCombo.setPrefWidth(230);
@@ -145,22 +140,42 @@ public class TransferPane {
         logArea.setStyle("-fx-font-family: monospace; -fx-font-size: 12px;");
         logArea.setPrefHeight(110);
 
-        Label tip = new Label("说明：选择 .txt / .hd / .tc / .bin 文件后点「开始传书」，会自动转换/复制到 book/v1/、写入书库、"
-                + "分配 pushId，并按所选设备推送通知。重复文件会覆盖更新，不会重复入库。\n"
+        Label tip = new Label("说明：点上方「选择资源文件…」添加 .txt / .hd / .tc / .bin，再点「导入并传新资源」，"
+                + "会自动转换/复制到 book/v1/、写入书库、分配 pushId，并按所选设备推送通知。重复文件会覆盖更新，不会重复入库。\n"
                 + "txt 电子书会按官方格式转成 UTF-8 纯文本 .hd 并默认归为“电子书”；.hd 默认“自动识别”内部单词/句子/诗文，"
                 + "可在表格的“资源类型”列逐项修改，或在上方选择本批默认类型。\n"
-                + "目标设备 SN 可直接输入；学习机连过一次服务后点「刷新设备」即可从列表选择。\n"
+                + "目标设备 SN 可直接输入；学习机连过一次服务后点「刷新设备」即可从列表选择。"
+                + "书库中的书用上方「推送选中书籍 / 一键推送全部」推送，共用同一目标设备 SN。\n"
                 + "书籍目录: " + booksDir.getAbsolutePath());
         tip.setStyle("-fx-text-fill: #666;");
         tip.setWrapText(true);
 
-        box.getChildren().addAll(table, fileBar, targetBar, progressBar, logArea, tip);
+        box.getChildren().addAll(table, targetBar, progressBar, logArea, tip);
         return box;
     }
 
-    /** 供书目管理页的“选择资源文件”按钮调用。 */
-    public void chooseFilesPublic() {
-        chooseFiles();
+    /** 导入队列的操作按钮，由书目管理页统一放在工具栏，避免上下重复。 */
+    public Node getToolbar() {
+        if (toolbar.getChildren().isEmpty()) {
+            addBtn.setOnAction(e -> chooseFiles());
+            removeBtn.setOnAction(e -> rows.removeAll(table.getSelectionModel().getSelectedItems()));
+            clearBtn.setOnAction(e -> rows.clear());
+            toolbar.getChildren().addAll(addBtn, removeBtn, clearBtn);
+        }
+        return toolbar;
+    }
+
+    /** 供书目管理页的推送按钮共用同一目标设备 SN。 */
+    public String getDeviceSn() {
+        return trim(deviceCombo.getValue());
+    }
+
+    public void refreshDevicesPublic() {
+        refreshDevices();
+    }
+
+    public void startTransferPublic() {
+        startTransfer();
     }
 
     private String defaultType() {
