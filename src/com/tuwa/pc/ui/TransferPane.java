@@ -3,6 +3,7 @@ package com.tuwa.pc.ui;
 import com.tuwa.pc.data.Database;
 import com.tuwa.pc.data.Prefs;
 import com.tuwa.pc.data.ResourceTypeDetector;
+import com.tuwa.pc.data.TxtToHdConverter;
 import com.tuwa.pc.model.Book;
 import javafx.application.Platform;
 import javafx.beans.property.SimpleStringProperty;
@@ -144,10 +145,10 @@ public class TransferPane {
         logArea.setStyle("-fx-font-family: monospace; -fx-font-size: 12px;");
         logArea.setPrefHeight(110);
 
-        Label tip = new Label("说明：选择 .hd / .tc / .bin 文件后点「开始传书」，会自动复制到 book/v1/、写入书库、"
+        Label tip = new Label("说明：选择 .txt / .hd / .tc / .bin 文件后点「开始传书」，会自动转换/复制到 book/v1/、写入书库、"
                 + "分配 pushId，并按所选设备推送通知。重复文件会覆盖更新，不会重复入库。\n"
-                + "资源类型默认“自动识别”：.hd 会按内部内容判断单词/句子/诗文，其余文件归为电子书；"
-                + "也可在表格的“资源类型”列逐项修改，或在上方选择本批默认类型。\n"
+                + "txt 电子书会先转换成 .hd 并默认归为“电子书”；.hd 默认“自动识别”内部单词/句子/诗文，"
+                + "可在表格的“资源类型”列逐项修改，或在上方选择本批默认类型。\n"
                 + "目标设备 SN 可直接输入；学习机连过一次服务后点「刷新设备」即可从列表选择。\n"
                 + "书籍目录: " + booksDir.getAbsolutePath());
         tip.setStyle("-fx-text-fill: #666;");
@@ -155,6 +156,11 @@ public class TransferPane {
 
         box.getChildren().addAll(table, fileBar, targetBar, progressBar, logArea, tip);
         return box;
+    }
+
+    /** 供书目管理页的“选择资源文件”按钮调用。 */
+    public void chooseFilesPublic() {
+        chooseFiles();
     }
 
     private String defaultType() {
@@ -166,7 +172,7 @@ public class TransferPane {
         FileChooser fc = new FileChooser();
         fc.setTitle("选择要传给学习机的资源文件");
         fc.getExtensionFilters().add(new FileChooser.ExtensionFilter(
-                "途蛙资源 (.hd/.tc/.bin)", "*.hd", "*.tc", "*.bin"));
+                "途蛙资源 (.txt/.hd/.tc/.bin)", "*.txt", "*.hd", "*.tc", "*.bin"));
         List<File> files = fc.showOpenMultipleDialog(stage);
         if (files == null || files.isEmpty()) return;
         String def = defaultType();
@@ -177,7 +183,8 @@ public class TransferPane {
             }
             if (!exists) {
                 TransferRow row = new TransferRow(f);
-                row.setType(def);
+                // txt 会先转换成 .hd，按电子书归类；避免自动识别把章节判成古诗文。
+                row.setType("txt".equalsIgnoreCase(extension(f.getName())) ? "电子书" : def);
                 rows.add(row);
             }
         }
@@ -232,8 +239,13 @@ public class TransferPane {
                         final String detected = catName;
                         Platform.runLater(() -> row.setNote("自动识别：" + detected));
                     }
+                    boolean isTxt = "txt".equalsIgnoreCase(extension(row.file.getName()));
+                    if (isTxt) {
+                        Platform.runLater(() -> row.setNote("txt 转换为 .hd 中"));
+                    }
                     Book b = importBook(row.file, cId);
-                    String note = "pushId=" + b.pushId + " bookId=" + b.bookId + " 归类=" + catName;
+                    String note = "pushId=" + b.pushId + " bookId=" + b.bookId + " 归类=" + catName
+                            + (isTxt ? " txt→hd" : "");
                     if (doPush) {
                         Platform.runLater(() -> row.setNote("推送中"));
                         Database db = Database.get();
@@ -274,16 +286,28 @@ public class TransferPane {
         t.start();
     }
 
-    /** 复制文件到书库、写库并返回 Book；重复文件名覆盖更新。 */
+    /** 复制/转换文件到书库、写库并返回 Book；重复文件名覆盖更新。 */
     private Book importBook(File src, int cId) throws Exception {
         if (!src.isFile()) throw new Exception("源文件不存在");
-        String ext = extension(src.getName());
-        if (!"hd".equalsIgnoreCase(ext) && !"tc".equalsIgnoreCase(ext) && !"bin".equalsIgnoreCase(ext)) {
-            throw new Exception("不支持的格式: ." + ext);
+        String srcExt = extension(src.getName());
+        File dest;
+        int generatedBookId = -1;
+        String ext;
+
+        if ("txt".equalsIgnoreCase(srcExt)) {
+            ext = "hd";
+            dest = new File(booksDir, "book/v1/" + stripExtension(src.getName()) + ".hd");
+            Files.createDirectories(dest.getParentFile().toPath());
+            generatedBookId = TxtToHdConverter.convert(src, dest);
+        } else if ("hd".equalsIgnoreCase(srcExt) || "tc".equalsIgnoreCase(srcExt)
+                || "bin".equalsIgnoreCase(srcExt)) {
+            ext = srcExt.toLowerCase();
+            dest = new File(booksDir, "book/v1/" + src.getName());
+            Files.createDirectories(dest.getParentFile().toPath());
+            Files.copy(src.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        } else {
+            throw new Exception("不支持的格式: ." + srcExt);
         }
-        File dest = new File(booksDir, "book/v1/" + src.getName());
-        Files.createDirectories(dest.getParentFile().toPath());
-        Files.copy(src.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING);
 
         Database db = Database.get();
         Book exist = db.getBookByFileName(dest.getName());
@@ -292,8 +316,8 @@ public class TransferPane {
         b.fileName = dest.getName();
         b.filePath = dest.getAbsolutePath();
         b.fileSize = dest.length();
-        b.fileExt = ext.toLowerCase();
-        b.bookId = parseBookId(src.getName());
+        b.fileExt = ext;
+        b.bookId = generatedBookId > 0 ? generatedBookId : parseBookId(dest.getName());
         b.pushId = exist != null && exist.pushId > 0 ? exist.pushId : db.nextPushId();
         b.categoryId = cId;
         b.category = Book.categoryIdToName(cId);

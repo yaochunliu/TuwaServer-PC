@@ -14,6 +14,7 @@ import javafx.application.Platform;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.geometry.Insets;
+import javafx.geometry.Orientation;
 import javafx.geometry.Pos;
 import javafx.scene.Scene;
 import javafx.scene.control.Alert;
@@ -23,6 +24,7 @@ import javafx.scene.control.CheckBox;
 import javafx.scene.control.ChoiceDialog;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
+import javafx.scene.control.SplitPane;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
 import javafx.scene.control.TableColumn;
@@ -43,7 +45,6 @@ import javafx.stage.Stage;
 import com.tuwa.pc.data.Database;
 import com.tuwa.pc.data.HdFileGenerator;
 import com.tuwa.pc.data.Prefs;
-import com.tuwa.pc.data.ResourceTypeDetector;
 import com.tuwa.pc.ui.CloudSyncPane;
 import com.tuwa.pc.dns.DnsServer;
 import com.tuwa.pc.dns.WinNet;
@@ -58,7 +59,7 @@ import com.tuwa.pc.server.TuwaHttpServer;
  */
 public class MainApp extends Application {
 
-    public static final String VERSION = "2.11.1";
+    public static final String VERSION = "2.12";
 
     private File dataDir;
     private File booksDir;
@@ -151,7 +152,6 @@ public class MainApp extends Application {
         tabs.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
 
         Tab bookTab = new Tab("书目管理", buildBookPane(stage));
-        Tab transferTab = new Tab("传电子书", new TransferPane(stage, booksDir, this::log, this::refreshBooks).getNode());
         Tab cloudTab = new Tab("云端同步", new CloudSyncPane(booksDir, this::log, this::refreshBooks).getNode());
         Tab addTab = new Tab("生成书籍", buildGeneratePane());
         devicePane = new DevicePane(this::log);
@@ -159,7 +159,7 @@ public class MainApp extends Application {
         Tab logTab = new Tab("日志", buildLogPane());
         Tab setTab = new Tab("设置", buildSettingsPane());
 
-        tabs.getTabs().addAll(bookTab, transferTab, cloudTab, addTab, devTab, logTab, setTab);
+        tabs.getTabs().addAll(bookTab, cloudTab, addTab, devTab, logTab, setTab);
         root.setCenter(tabs);
 
         Scene scene = new Scene(root, 900, 620);
@@ -225,7 +225,7 @@ public class MainApp extends Application {
     // ------------------------------------------------------------------
 
     private VBox buildBookPane(Stage stage) {
-        VBox box = new VBox(10);
+        VBox box = new VBox(8);
         box.setPadding(new Insets(12));
 
         // 【v2.8】按原始多级文件夹层级显示的树形表格
@@ -235,26 +235,29 @@ public class MainApp extends Application {
         bookTree.setShowRoot(true);
         TreeTableColumn<BookRow, String> cName = new TreeTableColumn<>("名称 / 书名");
         cName.setCellValueFactory(new TreeItemPropertyValueFactory<>("name"));
-        cName.setPrefWidth(300);
+        cName.setPrefWidth(260);
         TreeTableColumn<BookRow, String> cPush = new TreeTableColumn<>("pushId");
         cPush.setCellValueFactory(new TreeItemPropertyValueFactory<>("pushId"));
-        cPush.setPrefWidth(80);
+        cPush.setPrefWidth(70);
         TreeTableColumn<BookRow, String> cSize = new TreeTableColumn<>("大小");
         cSize.setCellValueFactory(new TreeItemPropertyValueFactory<>("size"));
-        cSize.setPrefWidth(100);
+        cSize.setPrefWidth(80);
         TreeTableColumn<BookRow, String> cState = new TreeTableColumn<>("推送状态");
         cState.setCellValueFactory(new TreeItemPropertyValueFactory<>("pushState"));
-        cState.setPrefWidth(100);
+        cState.setPrefWidth(90);
         TreeTableColumn<BookRow, String> cFile = new TreeTableColumn<>("文件");
         cFile.setCellValueFactory(new TreeItemPropertyValueFactory<>("file"));
-        cFile.setPrefWidth(240);
+        cFile.setPrefWidth(200);
         bookTree.getColumns().addAll(cName, cPush, cSize, cState, cFile);
-        bookTree.setPrefHeight(300);
+        bookTree.setPrefHeight(220);
         VBox.setVgrow(bookTree, javafx.scene.layout.Priority.ALWAYS);
 
-        HBox btns = new HBox(10);
-        Button importBtn = new Button("导入 .hd 文件");
-        importBtn.setOnAction(e -> importBook(stage));
+        // 【v2.12】传资源能力直接嵌入书目管理，不再单独开标签页
+        final TransferPane transferPane = new TransferPane(stage, booksDir, this::log, this::refreshBooks);
+
+        HBox btns = new HBox(8);
+        Button chooseBtn = new Button("选择资源文件…");
+        chooseBtn.setOnAction(e -> transferPane.chooseFilesPublic());
         Button pushBtn = new Button("推送到学习机");
         pushBtn.setStyle("-fx-base: #1976D2; -fx-text-fill: white; -fx-font-weight: bold;");
         pushBtn.setOnAction(e -> pushSelected());
@@ -267,7 +270,7 @@ public class MainApp extends Application {
         Button inspectBtn = new Button("解析预览 (双击书籍)");
         inspectBtn.setStyle("-fx-base: #E3F2FD;");
         inspectBtn.setOnAction(e -> openInspector(stage));
-        btns.getChildren().addAll(importBtn, pushBtn, pushAllBtn, delBtn, inspectBtn, refreshBtn);
+        btns.getChildren().addAll(chooseBtn, pushBtn, pushAllBtn, delBtn, inspectBtn, refreshBtn);
 
         // 双击书籍/资源文件 → 文件解析界面（模拟墨水屏显示 + 编辑 + 生成）
         bookTree.setOnMouseClicked(e -> {
@@ -278,65 +281,21 @@ public class MainApp extends Application {
 
         Label tip = new Label("提示：书籍按原始的多级文件夹（功能/学段/出版社组/出版社）分层显示。\n"
                 + "选中书或文件夹点「推送到学习机」，学习机联网后即可在待下载列表看到；不推送也能直接下载（兼容模式）。\n"
+                + "下方「一键传资源」支持 .txt 自动转 .hd、资源类型选择与推送；txt 电子书默认归为电子书分类。\n"
                 + "书籍目录: " + booksDir.getAbsolutePath());
         tip.setStyle("-fx-text-fill: #666;");
 
-        box.getChildren().addAll(bookTree, btns, tip);
+        VBox top = new VBox(8);
+        top.getChildren().addAll(bookTree, btns, tip);
+        VBox.setVgrow(bookTree, javafx.scene.layout.Priority.ALWAYS);
+
+        SplitPane split = new SplitPane();
+        split.setOrientation(Orientation.VERTICAL);
+        split.getItems().addAll(top, transferPane.getNode());
+        split.setDividerPositions(0.52);
+        VBox.setVgrow(split, javafx.scene.layout.Priority.ALWAYS);
+        box.getChildren().add(split);
         return box;
-    }
-
-    private void importBook(Stage stage) {
-        FileChooser fc = new FileChooser();
-        fc.setTitle("选择 .hd / .tc / .bin 资源文件");
-        fc.getExtensionFilters().add(new FileChooser.ExtensionFilter("途蛙资源", "*.hd", "*.tc", "*.bin"));
-        List<File> files = fc.showOpenMultipleDialog(stage);
-        if (files == null || files.isEmpty()) return;
-
-        ChoiceDialog<String> typeDialog = new ChoiceDialog<>(
-                ResourceTypeDetector.AUTO, ResourceTypeDetector.choices());
-        typeDialog.setTitle("资源类型");
-        typeDialog.setHeaderText("选择本次导入的资源类型");
-        typeDialog.setContentText("“自动识别”会按 .hd 文件内容判断单词 / 句子 / 诗文；"
-                + ".tc / .bin 默认归为电子书。");
-        Optional<String> typeChoice = typeDialog.showAndWait();
-        if (!typeChoice.isPresent()) return;
-        String chosenType = typeChoice.get();
-
-        Database db = Database.get();
-        int imported = 0;
-        for (File f : files) {
-            try {
-                // 复制到书籍目录
-                File dest = new File(booksDir, "book/v1/" + f.getName());
-                Files.copy(f.toPath(), dest.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-
-                int cId = ResourceTypeDetector.resolveCategoryId(chosenType, f);
-                String catName = ResourceTypeDetector.categoryName(cId);
-                Book b = new Book();
-                b.name = f.getName().replaceAll("\\.(hd|tc|bin)$", "");
-                b.fileName = f.getName();
-                b.filePath = dest.getAbsolutePath();
-                b.fileSize = f.length();
-                b.fileExt = f.getName().contains(".") ? f.getName().substring(f.getName().lastIndexOf('.') + 1) : "hd";
-                b.pushId = db.nextPushId();
-                b.bookId = (int) (Math.abs(f.getName().hashCode()) % 90000);
-                b.categoryId = cId;
-                b.category = catName;
-                b.l1CategoryId = cId;
-                b.l1CategoryName = catName;
-                b.md5 = md5Hex(f);
-                b.count = 1;
-                b.updateTime = System.currentTimeMillis() / 1000;
-                db.insertBook(b);
-                imported++;
-                log("导入资源: " + f.getName() + " (pushId=" + b.pushId + ", 归类=" + catName
-                        + ", " + f.length() + " 字节)");
-            } catch (IOException ex) {
-                log("导入失败 " + f.getName() + ": " + ex.getMessage());
-            }
-        }
-        refreshBooks();
-        log("共导入 " + imported + " 个资源");
     }
 
     /** 打开选中资源的文件解析界面：解析 → 墨水屏预览 → 编辑 → 另存/生成。 */
@@ -799,7 +758,7 @@ public class MainApp extends Application {
         log("=== 服务已启动 ===");
         log("HTTP: 0.0.0.0:" + httpPort);
         if (dnsOk) {
-            log("版本: v" + VERSION + "（DNS 劫持 + TCP 透明代理 + 一键传资源 + 资源类型选择/自动识别 + 云端下载后推送 + 墨水屏预览/编辑）");
+            log("版本: v" + VERSION + "（DNS 劫持 + TCP 透明代理 + 书目管理集成传资源 + txt转hd + 资源类型选择 + 墨水屏预览/编辑）");
             log("DNS 模式: " + (universal ? "万能劫持（所有域名 → " + p.getHotspotIp() + "）" : "白名单劫持（仅途蛙/NTP 域名）"));
             log("DNS:  " + dnsServer.bindAddresses() + " （UDP）");
             log("DNS:  " + dnsServer.tcpBindAddresses() + " （TCP）");
