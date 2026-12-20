@@ -227,10 +227,14 @@ public class TuwaHttpServer {
             }
 
             requestCount.incrementAndGet();
+            // 【v2.14.4】记录来源 IP：SN 识别失败时用于按 IP 关联推送队列
+            String clientIp = socket.getInetAddress() != null
+                    ? socket.getInetAddress().getHostAddress() : null;
+            Database.setClientIp(clientIp);
             int statusCode = routeRequest(method, rawPath, host, headers, body, output);
 
             String pathOnly = rawPath.contains("?") ? rawPath.substring(0, rawPath.indexOf('?')) : rawPath;
-            fireLog(socket.getInetAddress() != null ? socket.getInetAddress().getHostAddress() : "",
+            fireLog(clientIp != null ? clientIp : "",
                     method, "[LOCAL] " + pathOnly, statusCode, host, "local");
             output.flush();
         } catch (Exception e) {
@@ -301,17 +305,33 @@ public class TuwaHttpServer {
         for (String pair : q.split("&")) {
             int i = pair.indexOf('=');
             if (i > 0) {
+                String key, val;
                 try {
-                    map.put(URLDecoder.decode(pair.substring(0, i), "UTF-8"),
-                            URLDecoder.decode(pair.substring(i + 1), "UTF-8"));
+                    key = URLDecoder.decode(pair.substring(0, i), "UTF-8");
+                    val = URLDecoder.decode(pair.substring(i + 1), "UTF-8");
                 } catch (Exception e) {
-                    map.put(pair.substring(0, i), pair.substring(i + 1));
+                    key = pair.substring(0, i);
+                    val = pair.substring(i + 1);
                 }
+                map.put(key, val);
+                // 【v2.14.4】参数名大小写不敏感：设备上报的键名可能是 jgcode / Jgcode /
+                // JGCode 等任意大小写形式，原实现大小写敏感会取不到值，
+                // 导致设备注册成占位 SN（AAAA00000000），推送队列按 SN 查不到书，
+                // 表现为"设备连资源列表都加载不出来"。
+                map.putIfAbsent(key.toLowerCase(Locale.ROOT), val);
             } else if (!pair.isEmpty()) {
                 map.put(pair, "");
+                map.putIfAbsent(pair.toLowerCase(Locale.ROOT), "");
             }
         }
         return map;
+    }
+
+    /** 取参数，先按原名再按小写名找（大小写不敏感）。 */
+    private static String param(Map<String, String> params, String name) {
+        String v = params.get(name);
+        if (v != null) return v;
+        return params.get(name.toLowerCase(Locale.ROOT));
     }
 
     private Map<String, String> parseFormBody(String body) {
@@ -337,18 +357,21 @@ public class TuwaHttpServer {
         }
         if ("POST".equals(method) && "/Apiv/Users/jgcodeLogin".equals(path)) {
             Map<String, String> params = parseFormBody(body);
-            String account = params.get("Account");
+            String account = param(params, "Account");
             if (account == null) account = Prefs.get().getAccountHash();
-            String jgcode = params.get("jgcode");
-            if (jgcode == null) jgcode = Prefs.get().getDeviceSn();
+            String jgcode = param(params, "jgcode");
+            if (jgcode == null || jgcode.trim().isEmpty()) jgcode = Prefs.get().getDeviceSn();
 
             Database db = Database.get();
             if (db != null) {
                 db.upsertDevice(jgcode, 0, Prefs.get().getBabyName(), 0, Prefs.get().getProductName());
+                // 【v2.14.4】记录来源 IP，SN 识别失败时可按 IP 关联推送队列
+                db.updateDeviceClientIp(jgcode, Database.getClientIp());
                 // 【v2.10.1】抓包实证：设备登录上报 Account=ACC<32位hex>，旧版只用于生成 token、
                 // 未落库，导致设备页"账号"永远显示假默认值 tuwa_pc_user。这里保存真实账号。
                 db.updateDeviceAccount(jgcode, account);
-                System.out.println("[jgcodeLogin] sn=" + jgcode + " 账号=" + account);
+                System.out.println("[jgcodeLogin] sn=" + jgcode + " 账号=" + account
+                        + " 来源IP=" + Database.getClientIp());
             }
             String token = TokenGenerator.INSTANCE.generateLoginToken(jgcode, account);
             JSONObject response = new JSONObject();
@@ -362,12 +385,22 @@ public class TuwaHttpServer {
 
     private String resolveDeviceSn(String token) {
         String sn = TokenGenerator.INSTANCE.resolveDeviceSn(token);
-        if (!sn.isEmpty()) {
+        if (!sn.isEmpty() && !Database.isPlaceholderSn(sn)) {
             Database db = Database.get();
-            if (db != null) db.updateDeviceSeen(sn);
+            if (db != null) {
+                db.updateDeviceSeen(sn);
+                // 【v2.14.4】记录来源 IP，SN 解析失败时可按 IP 关联推送队列
+                db.updateDeviceClientIp(sn, Database.getClientIp());
+            }
             return sn;
         }
         Database db = Database.get();
+        // 【v2.14.4】token 里没解出可用 SN 时，用最近活跃的真实设备（跳过占位 SN），
+        // 不能把占位值当设备身份，否则推送队列按 SN 查不到书，设备加载不出资源列表。
+        if (db != null) {
+            String real = db.realDeviceSn();
+            if (!real.isEmpty()) return real;
+        }
         return db != null ? db.defaultDeviceSn() : Prefs.get().getDeviceSn();
     }
 

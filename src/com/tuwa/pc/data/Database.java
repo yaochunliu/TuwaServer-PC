@@ -112,7 +112,8 @@ public class Database {
                     "year INTEGER DEFAULT 0," +
                     "month INTEGER DEFAULT 0," +
                     "grade INTEGER DEFAULT 0," +
-                    "testingCovidUrl TEXT DEFAULT '')");
+                    "testingCovidUrl TEXT DEFAULT ''," +
+                    "clientIp TEXT DEFAULT '')");
             // 【v2.9】兼容旧库：设备资料字段缺列则补
             addColumnIfMissing("devices", "gender", "INTEGER DEFAULT 1");
             addColumnIfMissing("devices", "year", "INTEGER DEFAULT 0");
@@ -120,6 +121,8 @@ public class Database {
             addColumnIfMissing("devices", "grade", "INTEGER DEFAULT 0");
             addColumnIfMissing("devices", "testingCovidUrl", "TEXT DEFAULT ''");
             addColumnIfMissing("devices", "accountHash", "TEXT");
+            // 【v2.14.4】记录设备来源 IP：SN 识别失败时（占位 SN）仍能定位到真实设备
+            addColumnIfMissing("devices", "clientIp", "TEXT DEFAULT ''");
 
             // 设备配置表（每设备的功能开关）
             st.execute("CREATE TABLE IF NOT EXISTS device_config (" +
@@ -500,6 +503,26 @@ public class Database {
         return sns.isEmpty() ? "" : sns.get(0);
     }
 
+    /**
+     * 【v2.14.4】取"真实"设备 SN：跳过占位 SN（AAAA00000000）。
+     *
+     * <p>占位 SN 是本机在没有真实设备信息时用的默认值，绝不能当成设备身份，
+     * 否则推送队列会按 SN=A AAA00000000 关联，设备侧就取不到任何书。</p>
+     */
+    public String realDeviceSn() {
+        for (String sn : getAllDeviceSns()) {
+            if (sn != null && !sn.trim().isEmpty() && !isPlaceholderSn(sn)) return sn;
+        }
+        return "";
+    }
+
+    /** 是否是占位 SN。 */
+    public static boolean isPlaceholderSn(String sn) {
+        if (sn == null) return true;
+        String s = sn.trim();
+        return s.isEmpty() || s.equals("AAAA00000000") || s.equalsIgnoreCase("tuwa_pc_user");
+    }
+
     public String getDeviceBabyName(String sn) {
         try (PreparedStatement ps = conn.prepareStatement("SELECT babyName FROM devices WHERE sn=?")) {
             ps.setString(1, sn);
@@ -706,6 +729,11 @@ public class Database {
     /**
      * 【核心】按分类取该设备已推送、未下载、且本地有文件的书。
      * 对齐原版 getPushedBooksByCategory 的 SQL 语义。
+     *
+     * <p>【v2.14.4】新增按来源 IP 回退：设备上报的 SN 若与推送队列记录的 SN 不一致
+     * （常见于 SN 解析失败、被注册成占位值 AAAA00000000 的情况），
+     * 严格按 SN 过滤就会查不到任何书，表现为"设备连资源列表都加载不出来"。
+     * 此时按设备来源 IP 关联推送记录；仍查不到再回退到全局推送队列。</p>
      */
     public List<Book> getPushedBooksByCategory(String sn, int categoryId) {
         List<Book> list = new ArrayList<>();
@@ -722,7 +750,109 @@ public class Database {
         } catch (SQLException e) {
             e.printStackTrace();
         }
+        if (!list.isEmpty()) return list;
+
+        // 【v2.14.4】按来源 IP 回退：SN 对不上时，用同一 IP 的设备推送记录
+        if (clientIp != null && !clientIp.trim().isEmpty()) {
+            List<Book> byIp = queryPushedByIp(categoryId);
+            if (!byIp.isEmpty()) {
+                System.out.println("[wait/download] SN=" + sn + " 查不到，改按设备IP "
+                        + clientIp + " 匹配到 " + byIp.size() + " 本");
+                return byIp;
+            }
+        }
+        // 仍未匹配到：若全局只有一台设备在推送，就按该设备的队列返回
+        List<String> pushSns = getPushStateSns();
+        if (pushSns.size() == 1 && !pushSns.get(0).equals(sn)) {
+            List<Book> byOther = queryPushedBySn(pushSns.get(0), categoryId);
+            if (!byOther.isEmpty()) {
+                System.out.println("[wait/download] SN=" + sn + " 查不到，改用唯一推送设备 "
+                        + pushSns.get(0) + " 的队列（" + byOther.size() + " 本）");
+                return byOther;
+            }
+        }
         return list;
+    }
+
+    /** 按 SN 查该设备已推送未下载的书。 */
+    private List<Book> queryPushedBySn(String sn, int categoryId) {
+        List<Book> list = new ArrayList<>();
+        String sql = "SELECT b.* FROM books b JOIN push_state p ON b.bookId = p.bookId " +
+                "WHERE b.categoryId = ? AND p.sn = ? AND p.pushed = 1 AND p.downloaded = 0 " +
+                "AND (b.isDownloaded = 1 OR b.filePath != '') ORDER BY b.bookId DESC";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, categoryId);
+            ps.setString(2, sn);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) list.add(bookFrom(rs));
+            }
+        } catch (SQLException e) {
+            e.printStackTrace();
+        }
+        return list;
+    }
+
+    /**
+     * 【v2.14.4】按设备来源 IP 查推送记录：devices.clientIp 记录了最近一次请求该设备的
+     * 来源 IP，push_state 里的设备 SN 若能在 devices 表按 clientIp 匹配上，就用那个 SN 查。
+     */
+    private List<Book> queryPushedByIp(int categoryId) {
+        List<Book> list = new ArrayList<>();
+        String sql = "SELECT b.* FROM books b JOIN push_state p ON b.bookId = p.bookId " +
+                "WHERE b.categoryId = ? AND p.sn IN " +
+                "(SELECT sn FROM devices WHERE clientIp = ?) " +
+                "AND p.pushed = 1 AND p.downloaded = 0 " +
+                "AND (b.isDownloaded = 1 OR b.filePath != '') ORDER BY b.bookId DESC";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, categoryId);
+            ps.setString(2, clientIp);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) list.add(bookFrom(rs));
+            }
+        } catch (SQLException e) {
+            e.printStackTrace();
+        }
+        return list;
+    }
+
+    /** 所有存在推送记录的设备 SN。 */
+    private List<String> getPushStateSns() {
+        List<String> list = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT DISTINCT sn FROM push_state");
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                String s = rs.getString(1);
+                if (s != null && !s.trim().isEmpty()) list.add(s);
+            }
+        } catch (SQLException e) {
+            e.printStackTrace();
+        }
+        return list;
+    }
+
+    /** 【v2.14.4】记录当前请求的来源 IP（用于 SN 识别失败时按 IP 关联设备）。 */
+    private static volatile String clientIp = null;
+
+    /** 设置当前请求的来源 IP。 */
+    public static void setClientIp(String ip) {
+        if (ip != null && !ip.trim().isEmpty()) clientIp = ip.trim();
+    }
+
+    /** 取当前请求的来源 IP。 */
+    public static String getClientIp() { return clientIp; }
+
+    /** 记录设备来源 IP 到 devices 表。 */
+    public void updateDeviceClientIp(String sn, String ip) {
+        if (sn == null || sn.trim().isEmpty() || ip == null || ip.trim().isEmpty()) return;
+        try (PreparedStatement ps = conn.prepareStatement(
+                "UPDATE devices SET clientIp=? WHERE sn=?")) {
+            ps.setString(1, ip.trim());
+            ps.setString(2, sn.trim());
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            e.printStackTrace();
+        }
     }
 
     /** 该设备是否曾经有过任何推送记录（不管是否已下载/已删除）。
