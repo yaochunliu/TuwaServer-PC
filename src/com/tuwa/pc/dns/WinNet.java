@@ -126,6 +126,10 @@ public final class WinNet {
         runCapture("netsh", "advfirewall", "firewall", "delete", "rule", "name=" + httpRule);
         runCapture("netsh", "advfirewall", "firewall", "delete", "rule", "name=" + blockRule);
         runCapture("netsh", "advfirewall", "firewall", "delete", "rule", "name=" + subnetRule);
+        for (String ip : OFFICIAL_SERVER_IPS) {
+            runCapture("netsh", "advfirewall", "firewall", "delete", "rule",
+                    "name=TuwaServer-ProxyBlockIP-" + ip);
+        }
         runCapture("netsh", "advfirewall", "firewall", "add", "rule", "name=" + dnsRule,
                 "dir=in", "action=allow", "protocol=UDP", "localport=53");
         int c1 = lastExitCode;
@@ -136,17 +140,19 @@ public final class WinNet {
         int c3 = 0;
         String iface = (hotspotIp == null || hotspotIp.isEmpty()) ? null : findInterfaceByIp(hotspotIp);
         if (iface != null && !iface.isEmpty()) {
-            // 只阻断热点网卡出去的公网 80，避免影响 PC 自身上网和本机回环后端
-            runCapture("netsh", "advfirewall", "firewall", "add", "rule", "name=" + blockRule,
-                    "dir=out", "action=block", "protocol=TCP", "remoteport=80",
-                    "interface=\"" + iface + "\"");
-            c3 = lastExitCode;
-            if (c3 != 0) {
-                lastError = "热点网卡出站 80 阻断规则添加失败: " + lastOutput;
-            }
+            // 【v2.14.1】按网卡名阻断在 Windows 移动热点下不可用：
+            // 热点虚拟网卡（Microsoft Wi-Fi Direct Virtual Adapter）不会出现在
+            // Get-NetAdapter 里，PowerShell 的 -InterfaceAlias 必然报
+            // "The specified interface was not found"；而 netsh advfirewall 也不支持
+            // 按具体网卡名过滤（只有 interfacetype=），用 interface= 会报"接口类型无效"
+            // 且规则根本不会创建。所以这条规则历史上一直是失败的 —— 真实服务器照样应答，
+            // 与网卡层伪造的 SYN-ACK 竞争，请求就被转到官方服务器了。
+            // 这里不再依赖按网卡匹配，改为由下面的"按目标 IP 精确阻断"兜底。
+            c3 = 0;
+            lastError = null;
         } else {
-            // 找不到网卡名时不冒险全局阻断，仅记警告；最小帧长修复仍可独立生效
-            lastError = "未找到热点网卡 " + hotspotIp + "，跳过公网 80 阻断规则";
+            // 找不到网卡名时仅记警告；最小帧长修复与按 IP 阻断仍可独立生效
+            lastError = "未找到热点网卡 " + hotspotIp + "，跳过按网卡匹配的公网 80 阻断规则";
         }
         // 【v2.12.1】ICS/NAT 会把热点网卡的包从物理网卡发出，按“接口”匹配可能漏掉，
         // 真实 SYN-ACK 到达设备后打掉伪造连接。再按“热点网段源 IP”补一条阻断，
@@ -161,12 +167,92 @@ public final class WinNet {
                 if (lastExitCode != 0) {
                     lastError = "热点网段出站 80 阻断规则添加失败: " + lastOutput;
                 }
+                // 【v2.14.1】记录热点网段，后续按目标 IP 建的阻断规则也要带上它，
+                // 这样只拦学习机流量，PC 自身的云端同步/官方接口访问不受影响。
+                setHotspotSubnet(subnet);
             }
+        }
+        // 【v2.14.1】按目标 IP 精确阻断官方服务器。
+        // 按接口匹配对 ICS/NAT 转发的包无效（包实际从物理网卡出去），
+        // 只按源网段匹配又会把 PC 自身访问官方服务器（云端同步）一起拦掉。
+        // 所以这里按「热点网段源 IP + 目标 IP + 远程端口 80」组合匹配：
+        // 只拦学习机发往官方服务器的流量，PC 自身不受影响，真实 SYN-ACK 也不会再到达学习机。
+        for (String ip : OFFICIAL_SERVER_IPS) {
+            ensureBlockIpRule(ip);
         }
         if (c1 != 0 || c2 != 0) {
             return "netsh 防火墙规则添加失败（退出码 " + c1 + "/" + c2 + "），请手动放行 UDP 53 和 TCP 80 入站";
         }
         return null;
+    }
+
+    /**
+     * 【v2.14.1】官方服务器 IP 列表。
+     * <p>学习机直连这些 IP 时，真实服务器会与网卡层伪造的 SYN-ACK 竞争，
+     * 真实 SYN-ACK 抢先到达就会打掉本机连接（表现为请求转到了官方服务器）。
+     * 这里按"远程 IP + 远程端口 80"精确阻断它们。</p>
+     */
+    private static final String[] OFFICIAL_SERVER_IPS = {
+            "39.107.79.193",    // prod.study.tuwa.st / prod.app.tuwa.st
+            "120.232.129.89",   // yunstudy.koo6.cn 登录服
+            "47.98.116.42",     // p.s3.tuwa.starot.com 文件服
+    };
+
+    /** 已建过阻断规则的 IP（避免重复调用 netsh）。 */
+    private static final java.util.Set<String> blockedIps =
+            java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<String>());
+
+    /** 热点网段（形如 192.168.137.0/24），用于把阻断规则限定在学习机流量上。 */
+    private static volatile String hotspotSubnet = null;
+
+    /**
+     * 【v2.14.1】为某个目标 IP 创建"出站 TCP 80 阻断"规则。
+     *
+     * <p>官方服务器 IP 可能变化，静态列表不够用。DnsHijack 在网卡层看到学习机
+     * 连哪个公网 IP 就会打印出来，调用方据此动态补规则。</p>
+     *
+     * <p><b>为什么必须同时限定源网段</b>：云端同步功能需要 PC 自己直连官方服务器，
+     * 若只按 {@code remoteip=} 匹配，PC 自身的下载/登录也会被拦掉。
+     * 加上 {@code localip=热点网段} 后，只拦学习机（192.168.137.x）发往官方服务器的 80 流量，
+     * PC 自身源 IP 不在该网段，不受影响。</p>
+     *
+     * <p>抓包侧已验证：DnsHijack 在热点虚拟网卡上看到的源 IP 就是学习机的原始地址
+     * （192.168.137.x），Windows 移动热点的 ICS 在把流量转发到物理网卡时才做 NAT，
+     * 因此出热点网卡时 localip 仍是热点网段地址，规则能够命中。</p>
+     *
+     * @return true 表示规则已存在或创建成功
+     */
+    public static boolean ensureBlockIpRule(String ip) {
+        if (!isWindows() || ip == null || ip.trim().isEmpty()) return false;
+        ip = ip.trim();
+        if (!ip.matches("\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}")) return false;
+        if (!blockedIps.add(ip)) return true;   // 已建过
+        runCapture("netsh", "advfirewall", "firewall", "delete", "rule",
+                "name=TuwaServer-ProxyBlockIP-" + ip);
+        String subnet = hotspotSubnet;
+        if (subnet != null && !subnet.isEmpty()) {
+            // 精确版：只拦学习机 → 官方 IP 的 80 流量，PC 自身上网不受影响
+            runCapture("netsh", "advfirewall", "firewall", "add", "rule",
+                    "name=TuwaServer-ProxyBlockIP-" + ip,
+                    "dir=out", "action=block", "protocol=TCP", "remoteport=80",
+                    "localip=" + subnet, "remoteip=" + ip);
+        } else {
+            // 兜底：拿不到热点网段时只按目标 IP 匹配
+            runCapture("netsh", "advfirewall", "firewall", "add", "rule",
+                    "name=TuwaServer-ProxyBlockIP-" + ip,
+                    "dir=out", "action=block", "protocol=TCP", "remoteport=80",
+                    "remoteip=" + ip);
+        }
+        if (lastExitCode != 0) {
+            blockedIps.remove(ip);
+            return false;
+        }
+        return true;
+    }
+
+    /** 记录热点网段，供后续阻断规则限定源地址使用。 */
+    public static void setHotspotSubnet(String subnet) {
+        hotspotSubnet = subnet;
     }
 
     /** 移除防火墙规则（停止服务时清理，忽略错误）。 */
@@ -176,6 +262,15 @@ public final class WinNet {
         runCapture("netsh", "advfirewall", "firewall", "delete", "rule", "name=TuwaServer-HTTP80");
         runCapture("netsh", "advfirewall", "firewall", "delete", "rule", "name=TuwaServer-ProxyBlock80");
         runCapture("netsh", "advfirewall", "firewall", "delete", "rule", "name=TuwaServer-ProxyBlock80Subnet");
+        for (String ip : OFFICIAL_SERVER_IPS) {
+            runCapture("netsh", "advfirewall", "firewall", "delete", "rule",
+                    "name=TuwaServer-ProxyBlockIP-" + ip);
+        }
+        for (String ip : new java.util.ArrayList<String>(blockedIps)) {
+            runCapture("netsh", "advfirewall", "firewall", "delete", "rule",
+                    "name=TuwaServer-ProxyBlockIP-" + ip);
+        }
+        blockedIps.clear();
     }
 
     /**

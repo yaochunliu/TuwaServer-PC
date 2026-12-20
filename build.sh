@@ -3,7 +3,7 @@
 # 产出：dist/TuwaServer/ 目录（含 exe 启动器 + 内置 JRE + 应用 jar）
 set -e
 
-APP_VERSION="2.14"   # 每次发版必须递增，与 MainApp.VERSION 保持一致
+APP_VERSION="2.14.1"   # 每次发版必须递增，与 MainApp.VERSION 保持一致
 
 cd "$(dirname "$0")"
 ROOT=$(pwd)
@@ -281,6 +281,22 @@ v2.7 改用与 DNS 劫持相同的、久经考验的网卡层方案：DnsHijack.
     TC 逐首填写歌名、作者、歌词、封面、背景、MP3。
 - 版本号自动同步：构建时以 build.sh 的 APP_VERSION 改写源码版本常量，打包后校验
   jar 内版本，不一致直接中止，修复"改了版本号但打包了旧 class 导致标题版本不更新"。
+
+【学习机请求被转到官方服务器（v2.14.1）】
+根因是防火墙的"阻断热点网卡公网 80 直连"规则从未真正创建：
+- netsh advfirewall 不支持 interface= 参数（合法的是 interfacetype=），
+  用 interface= 会报"指定的接口类型无效"并直接中止整条命令，规则根本不存在；
+- 改用 PowerShell 的 -InterfaceAlias 同样失败：Windows 移动热点的虚拟网卡
+  （Microsoft Wi-Fi Direct Virtual Adapter）不出现在 Get-NetAdapter 里，
+  必然报 "The specified interface was not found"。
+于是真实服务器照常应答，与网卡层伪造的 SYN-ACK 竞争，抢先到达的会把学习机的
+连接带到官方服务器去（本地明明在应答，请求却走了官方）。
+
+改为按「热点网段源 IP + 目标 IP + 远程端口 80」组合精确阻断：
+- 官方服务器 IP 静态列表 + 运行时动态发现（DnsHijack 每次接管都会打印目标 IP，
+  发现新 IP 立刻补规则），官方 IP 变化也能自动跟上；
+- 带上源网段 192.168.137.0/24，只拦学习机流量，PC 自身的云端同步/官方接口访问不受影响；
+- 修掉"规则添加失败却仍打印『已阻断』"的误导日志。
 
 【设备页：设备信息编辑 + 功能模块（v2.9 重要升级）】
 "设备"页完整对齐手机 App：

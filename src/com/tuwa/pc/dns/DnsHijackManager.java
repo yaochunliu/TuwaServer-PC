@@ -35,6 +35,12 @@ public final class DnsHijackManager {
     /** DnsHijack 的连接日志行：[连接] 192.168.137.161 → 39.107.79.193:80 */
     private static final Pattern CONN_LINE = Pattern.compile(
             "\\[连接\\]\\s+[\\d.]+\\s+→\\s+([\\d.]+):(\\d+)");
+    /**
+     * 【v2.14.1】TCP 代理日志行：[TCP代理] 192.168.137.103 → 39.107.79.193:80  已应答SYN-ACK...
+     * 目标 IP 就是学习机要连的官方服务器地址，用它来动态补防火墙阻断规则。
+     */
+    private static final Pattern TCP_TARGET_LINE = Pattern.compile(
+            "\\[TCP代理\\]\\s+[\\d.]+\\s+→\\s+([\\d.]+):(\\d+)");
 
     public DnsHijackManager(File appDir, Consumer<String> logSink) {
         this(appDir, logSink, null);
@@ -94,6 +100,16 @@ public final class DnsHijackManager {
                             Matcher m = CONN_LINE.matcher(out);
                             if (m.find()) {
                                 tcpTargetSink.accept(m.group(1) + ":" + m.group(2));
+                            }
+                        }
+                        // 【v2.14.1】学习机连向哪个公网 IP，就为哪个 IP 补一条出站 80 阻断规则。
+                        // 真实服务器若同时应答，会与网卡层伪造的 SYN-ACK 竞争，
+                        // 抢先到达的那个 SYN-ACK 会把学习机的连接带到官方服务器去。
+                        Matcher tm = TCP_TARGET_LINE.matcher(out);
+                        if (tm.find() && "80".equals(tm.group(2))) {
+                            String targetIp = tm.group(1);
+                            if (WinNet.ensureBlockIpRule(targetIp)) {
+                                logSink.accept("[DnsHijack] 已阻断学习机直连官方服务器 " + targetIp + ":80");
                             }
                         }
                     }
