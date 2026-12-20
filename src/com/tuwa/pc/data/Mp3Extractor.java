@@ -120,7 +120,9 @@ public final class Mp3Extractor {
     }
 
     private FrameHit findFirstFrame(byte[] raw) {
-        int limit = Math.min(2000, raw.length - 8);
+        // ID3 标签可能很大（实测带封面/APIC 的标签超过 2KB），
+        // 因此不能只在前 2000 字节里找帧，改为扫描整个缓冲区。
+        int limit = raw.length - 8;
         for (int i = 0; i < limit; i++) {
             Mp3FrameHeader h = validFramePair(raw, i);
             if (h != null) return new FrameHit(i, h);
@@ -201,7 +203,13 @@ public final class Mp3Extractor {
         fake[1] = (byte) 0xFB;
         fake[2] = h.getHeaderBytes()[2];
         fake[3] = (byte) 0xC0;
-        System.arraycopy(info, 0, fake, 21, 120);
+        // LAME/Info 扩展帧头共 141 字节（4 字节帧头 + 137 字节扩展），
+        // 但低码率帧的实际帧长可能不足 141 字节，此时只写入放得下的部分。
+        int infoOff = 21;
+        int infoLen = Math.min(info.length, fake.length - infoOff);
+        if (infoLen > 0) {
+            System.arraycopy(info, 0, fake, infoOff, infoLen);
+        }
         return new LameInfo(fake, totalBytes, totalFrames);
     }
 }

@@ -57,7 +57,7 @@ import com.tuwa.pc.server.TuwaHttpServer;
  */
 public class MainApp extends Application {
 
-    public static final String VERSION = "2.13";
+    public static final String VERSION = "2.14";
 
     private File dataDir;
     private File booksDir;
@@ -75,6 +75,8 @@ public class MainApp extends Application {
     private TreeItem<BookRow> bookTreeRoot;
     private ListView<String> deviceList;
     private DevicePane devicePane;
+    /** 主窗口 Stage，供各面板作为父窗口使用。 */
+    private Stage mainStage;
     private TransferPane transferPane;
     private TextField snField;
     private TextField hotspotIpField;
@@ -129,6 +131,7 @@ public class MainApp extends Application {
     public void start(Stage stage) {
         initDirs();
         initData();
+        this.mainStage = stage;
 
         stage.setTitle("途蛙本地服务器 PC 版 v" + VERSION);
         BorderPane root = new BorderPane();
@@ -457,62 +460,13 @@ public class MainApp extends Application {
     // ------------------------------------------------------------------
 
     private VBox buildGeneratePane() {
+        // 复用 CustomBookPane：提供格式（HD 诗文/单词/句子、TC、BIN）与分类选择，
+        // 并支持逐条填写标题、文本、音频与图片。
+        CustomBookPane pane = new CustomBookPane(mainStage, booksDir, this::refreshBooks);
         VBox box = new VBox(10);
-        box.setPadding(new Insets(12));
-
-        Label lbl = new Label("书名：");
-        TextField nameField = new TextField();
-        nameField.setPromptText("例如：唐诗三百首");
-
-        Label fmt = new Label("内容格式：每行一条，用 | 分隔\n  标题|作者|朝代|正文\n正文中的换行写成 \\n");
-        fmt.setStyle("-fx-text-fill: #666;");
-
-        TextArea contentArea = new TextArea();
-        contentArea.setPromptText("静夜思|李白|唐|床前明月光，疑是地上霜。\\n举头望明月，低头思故乡。\n春晓|孟浩然|唐|春眠不觉晓，处处闻啼鸟。");
-        contentArea.setPrefHeight(280);
-
-        Button genBtn = new Button("生成 .hd 并入库");
-        genBtn.setStyle("-fx-font-size: 13px;");
-        genBtn.setOnAction(e -> {
-            String bookName = nameField.getText().trim();
-            if (bookName.isEmpty()) {
-                showAlert("提示", "请输入书名");
-                return;
-            }
-            String text = contentArea.getText();
-            List<HdFileGenerator.PoemItem> poems = HdFileGenerator.INSTANCE.parsePoemsFromText(text);
-            if (poems.isEmpty()) {
-                showAlert("提示", "没有解析到任何条目，请检查格式");
-                return;
-            }
-            String safeName = bookName.replaceAll("[\\\\/:*?\"<>|]", "_");
-            File out = new File(booksDir, "book/v1/" + safeName + ".hd");
-            int fileId = HdFileGenerator.INSTANCE.generate(out, bookName, poems);
-            if (fileId < 0) {
-                showAlert("错误", "生成失败");
-                return;
-            }
-            Database db = Database.get();
-            Book b = new Book();
-            b.name = bookName;
-            b.fileName = safeName + ".hd";
-            b.filePath = out.getAbsolutePath();
-            b.fileSize = out.length();
-            b.fileExt = "hd";
-            b.bookId = fileId;
-            b.pushId = db.nextPushId();
-            b.count = poems.size();
-            b.md5 = md5Hex(out);
-            b.updateTime = System.currentTimeMillis() / 1000;
-            db.insertBook(b);
-            refreshBooks();
-            log("生成书籍《" + bookName + "》成功：fileId=" + fileId + "，条目=" + poems.size()
-                    + "，pushId=" + b.pushId + "，大小=" + out.length() + " 字节");
-            showAlert("完成", "已生成《" + bookName + "》\n书号: " + fileId + "\n条目: " + poems.size()
-                    + "\npushId: " + b.pushId + "\n\n启动服务后学习机即可下载。");
-        });
-
-        box.getChildren().addAll(lbl, nameField, fmt, contentArea, genBtn);
+        box.setPadding(new Insets(0));
+        box.getChildren().add(pane.build());
+        VBox.setVgrow(box, javafx.scene.layout.Priority.ALWAYS);
         return box;
     }
 

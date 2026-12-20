@@ -175,9 +175,11 @@ public final class HdFileParser {
                 }
                 case 4: {
                     if (eid == 3) {
+                        // 单词发音（音频）
                         poem.setWordAudioSize(param1);
                         poem.setWordAudioOffset(param2);
                     } else if (eid == 6) {
+                        // 例句发音（音频）
                         poem.setExampleAudioSize(param1);
                         poem.setExampleAudioOffset(param2);
                     } else {
@@ -190,6 +192,18 @@ public final class HdFileParser {
                             poem.setImgSize(param1);
                             poem.setImgOffset(param2);
                         }
+                    }
+                    break;
+                }
+                case 3: {
+                    // etype=3：条目级整体数据块。实测官方单词书此处存的是 1bpp 插图，
+                    // 先按位图头判定；不是位图时再按音频处理。
+                    byte[] raw = readRawBlock((int) param2, (int) param1);
+                    if (isBitmapBlock(raw)) {
+                        poem.getImages().add(raw);
+                    } else if (param1 > 0) {
+                        poem.setImgSize(param1);
+                        poem.setImgOffset(param2);
                     }
                     break;
                 }
@@ -384,6 +398,32 @@ public final class HdFileParser {
         private long exampleAudioSize, exampleAudioOffset;
         private String sentenceId = "";
 
+        /** 一条音频资源（槽位 + 偏移 + 长度）。 */
+        public static final class AudioRef {
+            private final String kind;
+            private final long offset;
+            private final long size;
+
+            public AudioRef(String kind, long offset, long size) {
+                this.kind = kind; this.offset = offset; this.size = size;
+            }
+            public String getKind() { return kind; }
+            public long getOffset() { return offset; }
+            public long getSize() { return size; }
+        }
+
+        /**
+         * 本条目可用的全部音频槽位。
+         * 单词类：单词发音(eid=3) / 例句发音(eid=6)；诗文类：朗读音频（etype=4 其他 id）。
+         */
+        public List<AudioRef> audioRefs() {
+            List<AudioRef> list = new ArrayList<AudioRef>();
+            if (wordAudioSize > 0) list.add(new AudioRef("单词发音", wordAudioOffset, wordAudioSize));
+            if (exampleAudioSize > 0) list.add(new AudioRef("例句发音", exampleAudioOffset, exampleAudioSize));
+            if (imgSize > 0) list.add(new AudioRef("朗读音频", imgOffset, imgSize));
+            return list;
+        }
+
         public String getContentType() {
             if (!word.isEmpty()) return "word";
             return (!sentenceId.isEmpty() && !poemText.isEmpty()) ? "sentence" : "poem";
@@ -481,7 +521,11 @@ public final class HdFileParser {
             return sb.toString();
         }
 
-        /** 按绝对偏移/长度取原始字节并按需解密（ID3 明文直接返回）。 */
+        /**
+         * 按绝对偏移/长度取原始字节并按需解密。
+         * 实测官方 HD 的音频均为明文（ID3 头或 MP3 帧同步），因此先做格式识别，
+         * 识别为明文就直接返回，避免把明文 MP3 当密文 DES 解密成乱码。
+         */
         public byte[] audioBlock(long offset, long size) {
             if (size <= 0 || offset <= 0) return null;
             int start = (int) offset;
@@ -489,8 +533,15 @@ public final class HdFileParser {
             if (start < 0 || end > rawData.length || end <= start) return null;
             byte[] raw = Arrays.copyOfRange(rawData, start, end);
             if (cryptoKey == null) return raw;
-            if (raw.length >= 3 && raw[0] == 'I' && raw[1] == 'D' && raw[2] == '3') return raw;
+            if (isPlainAudio(raw)) return raw;
             return HdCrypto.INSTANCE.decryptAudioBlock(raw, cryptoKey);
+        }
+
+        /** 明文音频判定：ID3 标签头，或 MP3 帧同步字。 */
+        public static boolean isPlainAudio(byte[] raw) {
+            if (raw == null || raw.length < 2) return false;
+            if (raw.length >= 3 && raw[0] == 'I' && raw[1] == 'D' && raw[2] == '3') return true;
+            return (raw[0] & 0xFF) == 0xFF && (raw[1] & 0xE0) == 0xE0;
         }
 
         /** 该条目的主朗读音频（etype=4 且 eid 非 3/6，存于 imgOffset/imgSize）。 */

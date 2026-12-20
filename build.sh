@@ -3,7 +3,7 @@
 # 产出：dist/TuwaServer/ 目录（含 exe 启动器 + 内置 JRE + 应用 jar）
 set -e
 
-APP_VERSION="2.13"   # 每次发版必须递增，与 MainApp.VERSION 保持一致
+APP_VERSION="2.14"   # 每次发版必须递增，与 MainApp.VERSION 保持一致
 
 cd "$(dirname "$0")"
 ROOT=$(pwd)
@@ -34,7 +34,17 @@ for j in "$JFX"/javafx-*.jar; do
 done
 [ -z "$JFX_MP" ] && JFX_MP="$JFX"
 
-echo "===== 1. 清理并编译 ====="
+echo "===== 1. 同步版本号并清理编译 ====="
+# 以本脚本的 APP_VERSION 为唯一事实来源，改写源码里的 VERSION 常量，
+# 避免出现「改了源码但忘记重新编译 / 打包了旧 class」导致标题版本号不更新。
+MAIN_APP="src/com/tuwa/pc/ui/MainApp.java"
+if [ -f "$MAIN_APP" ]; then
+  if grep -q 'public static final String VERSION' "$MAIN_APP"; then
+    sed -i "s/public static final String VERSION = \"[^\"]*\"/public static final String VERSION = \"$APP_VERSION\"/" "$MAIN_APP"
+    echo "版本号已同步为 v$APP_VERSION"
+  fi
+fi
+
 rm -rf build/classes
 mkdir -p build/classes
 javac -encoding UTF-8 \
@@ -61,6 +71,15 @@ Main-Class: com.tuwa.pc.ui.MainApp
 EOF
 jar cfm dist/TuwaServer/app/TuwaServer.jar build/manifest.txt -C build/classes .
 echo "jar 大小: $(du -h dist/TuwaServer/app/TuwaServer.jar | cut -f1)"
+
+# 校验 jar 内确实是本次要发布的版本号，防止打包到旧 class
+JAR_VER=$(strings build/classes/com/tuwa/pc/ui/MainApp.class 2>/dev/null \
+  | grep -oE '^2\.[0-9]+(\.[0-9]+)?$' | head -1)
+if [ -n "$JAR_VER" ] && [ "$JAR_VER" != "$APP_VERSION" ]; then
+  echo "[错误] jar 内版本为 $JAR_VER，与目标版本 $APP_VERSION 不一致，已中止打包。"
+  exit 1
+fi
+echo "jar 版本校验通过: v$JAR_VER"
 
 echo "===== 4. 编译 Windows exe 启动器 ====="
 mkdir -p build/launcher
@@ -245,6 +264,23 @@ v2.7 改用与 DNS 劫持相同的、久经考验的网卡层方案：DnsHijack.
   * TC：封面/背景用分层编辑器添加图片、文字、符号、图标，支持拖动/缩放/旋转/翻转/调序/
     交集差集布尔运算，再选择 MP3 生成 .tc；生成后自动加入书库并刷新书目管理。
 - 抖动方式可选 Floyd–Steinberg / 4×4 / 8×8，预览与最终写入一致；提供"抖动预览"按最终效果查看。
+
+【单词书音频与插图修复 + 生成向导升级（v2.14）】
+- 修复单词类 .hd 在解析界面看不到音频和图片的问题：
+  * 单词音频实际存放在 wordAudioOffset / exampleAudioOffset 两个槽位，改为分别显示
+    "单词发音""例句发音""朗读音频"，可播放并导出 MP3；
+  * 官方 .hd 的音频与图片都是明文（ID3 头 / MP3 帧同步），旧版会把明文 MP3 当密文
+    DES 解密成乱码，现改为先识别明文格式再决定是否解密；
+  * 单词插图位于条目的 etype=3 槽位，改为正确提取，并在墨水屏预览里与文字叠加显示；
+  * 新增"导出全书音频为 MP3…"批量导出；
+  * 修复 MP3 提取缺陷：低码率帧放不下 LAME 扩展头的数组越界崩溃、大 ID3 标签找不到音频帧。
+- "生成书籍"页与解析窗口"生成新文件…"共用同一套向导：
+  * "生成格式"可选 HD·古诗文 / HD·单词 / HD·句子 / TC·音乐 / BIN（暂未支持）；
+  * "分类"可选 背单词/听力练习/口语通关/古诗文/知识卡片/电子书/听书馆；
+  * 逐条填写主字段（单词或标题）、音标/作者、正文或例句、插图、发音、例句发音；
+    TC 逐首填写歌名、作者、歌词、封面、背景、MP3。
+- 版本号自动同步：构建时以 build.sh 的 APP_VERSION 改写源码版本常量，打包后校验
+  jar 内版本，不一致直接中止，修复"改了版本号但打包了旧 class 导致标题版本不更新"。
 
 【设备页：设备信息编辑 + 功能模块（v2.9 重要升级）】
 "设备"页完整对齐手机 App：

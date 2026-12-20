@@ -207,7 +207,7 @@ public final class FileInspector {
             itemList.getItems().setAll(items);
             int audioCount = 0;
             for (HdFileParser.HdPoem p : hd.getPoems()) {
-                if (p.getImgSize() > 0 || p.getWordAudioSize() > 0 || p.getExampleAudioSize() > 0) audioCount++;
+                if (!p.audioRefs().isEmpty()) audioCount++;
             }
             status.setText(String.format(Locale.ROOT,
                     "书号=%d · 版本 %d.%d.%d.%d · 分组=%d · 元数据=%d · 图片=%d · 音频=%d · 文件=%d B · 密钥=%s",
@@ -393,14 +393,29 @@ public final class FileInspector {
         drawImages(g, poem.getImages());
         String type = poem.getContentType();
         if ("word".equals(type)) {
-            drawCentered(g, poem.getWord(), 44, 26 * SCALE, FontWeight.BOLD);
-            if (!poem.getPhonetic().isEmpty()) {
-                drawCentered(g, "/" + poem.getPhonetic() + "/", 16 * SCALE, 78 * SCALE, FontWeight.NORMAL);
-            }
-            drawWrapped(g, poem.getMeaning(), 22, 110, 240, 26);
-            if (!poem.getExampleEn().isEmpty()) {
-                drawWrapped(g, poem.getExampleEn(), 16, 190, 240, 24);
-                drawWrapped(g, poem.getExampleCn(), 14, 250, 240, 22);
+            // 单词插图铺底，文字叠在上方
+            boolean hasImage = !poem.getImages().isEmpty();
+            drawWordImages(g, poem.getImages());
+            if (hasImage) {
+                drawCentered(g, poem.getWord(), 44, 40 * SCALE, FontWeight.BOLD);
+                if (!poem.getPhonetic().isEmpty()) {
+                    drawCentered(g, "/" + poem.getPhonetic() + "/", 16 * SCALE, 96 * SCALE, FontWeight.NORMAL);
+                }
+                drawWrapped(g, poem.getMeaning(), 22, 130, 240, 26);
+                if (!poem.getExampleEn().isEmpty()) {
+                    drawWrapped(g, poem.getExampleEn(), 16, 210, 240, 24);
+                    drawWrapped(g, poem.getExampleCn(), 14, 268, 240, 22);
+                }
+            } else {
+                drawCentered(g, poem.getWord(), 44, 26 * SCALE, FontWeight.BOLD);
+                if (!poem.getPhonetic().isEmpty()) {
+                    drawCentered(g, "/" + poem.getPhonetic() + "/", 16 * SCALE, 78 * SCALE, FontWeight.NORMAL);
+                }
+                drawWrapped(g, poem.getMeaning(), 22, 110, 240, 26);
+                if (!poem.getExampleEn().isEmpty()) {
+                    drawWrapped(g, poem.getExampleEn(), 16, 190, 240, 24);
+                    drawWrapped(g, poem.getExampleCn(), 14, 250, 240, 22);
+                }
             }
         } else {
             String title = poem.getTitle().isEmpty() ? "第" + poem.getIndex() + "首" : poem.getTitle();
@@ -435,14 +450,26 @@ public final class FileInspector {
         box.getChildren().add(info("主标题", primary));
         box.getChildren().add(info("作者/朝代", poem.getAuthor() + " / " + poem.getDynasty()));
         box.getChildren().add(info("段数 stanzas", String.valueOf(poem.getStanzas())));
-        box.getChildren().add(info("音频偏移/长度",
-                poem.getImgOffset() + " / " + poem.getImgSize()));
 
-        // 音频操作
-        box.getChildren().add(audioButtons(
-                hd.audioBlock(poem.getImgOffset(), poem.getImgSize()),
-                "audio_" + (index + 1)));
+        // 音频：单词类有「单词发音 / 例句发音」，诗文类有「朗读音频」
+        List<HdFileParser.HdPoem.AudioRef> refs = poem.audioRefs();
+        if (refs.isEmpty()) {
+            box.getChildren().add(info("音频", "（本条目无音频）"));
+        } else {
+            for (HdFileParser.HdPoem.AudioRef ref : refs) {
+                box.getChildren().add(info(ref.getKind() + " 偏移/长度",
+                        ref.getOffset() + " / " + ref.getSize()));
+                box.getChildren().add(audioButtons(
+                        hd.audioBlock(ref.getOffset(), ref.getSize()),
+                        "hd_" + (index + 1) + "_" + ref.getKind()));
+            }
+        }
         box.getChildren().add(imageSection(poem.getImages(), "hd_" + (index + 1)));
+
+        // 全书音频批量导出
+        Button exportAll = new Button("导出全书音频为 MP3…");
+        exportAll.setOnAction(e -> exportHdAllAudio());
+        box.getChildren().add(exportAll);
 
         // 可编辑文本块
         box.getChildren().add(new Label("可编辑文本块（改完点「应用并另存新 .hd」）："));
@@ -625,12 +652,32 @@ public final class FileInspector {
         return page.getIndex() == 0 ? page.getFrontImage() : page.getBackImage();
     }
 
+    private void exportHdAllAudio() {
+        if (hd == null) return;
+        File dir = chooseDirectory("选择导出目录");
+        if (dir == null) return;
+        int ok = 0;
+        for (HdFileParser.HdPoem p : hd.getPoems()) {
+            for (HdFileParser.HdPoem.AudioRef ref : p.audioRefs()) {
+                byte[] raw = hd.audioBlock(ref.getOffset(), ref.getSize());
+                if (raw == null || raw.length == 0) continue;
+                Mp3Extractor.Mp3Result r = Mp3Extractor.INSTANCE.extract(raw);
+                byte[] out = r != null ? r.getMp3() : raw;
+                String base = String.format(Locale.ROOT, "%04d_%s", p.getIndex(), ref.getKind());
+                try {
+                    Files.write(new File(dir, base + ".mp3").toPath(), out);
+                    ok++;
+                } catch (Exception ignored) { }
+            }
+        }
+        showInfo("完成", "已导出 " + ok + " 个音频文件到：\n" + dir.getAbsolutePath());
+    }
+
     private void exportAllAudio() {
         if (bin == null || bin.getAudioList().isEmpty()) {
             showInfo("提示", "该容器没有可导出的音频块");
             return;
-        }
-        File dir = chooseDirectory("选择导出目录");
+        }        File dir = chooseDirectory("选择导出目录");
         if (dir == null) return;
         int ok = 0;
         for (int i = 0; i < bin.getAudioList().size(); i++) {
@@ -729,6 +776,37 @@ public final class FileInspector {
             double fit = Math.min((CANVAS_W * SCALE) / b.getWidth(), (CANVAS_H * SCALE) / b.getHeight());
             double x = (CANVAS_W * SCALE - b.getWidth() * fit) / 2;
             g.drawImage(toImage(b), x, 0, b.getWidth() * fit, b.getHeight() * fit);
+        }
+    }
+
+    /**
+     * 单词类条目的插图：官方单词书的插图是一整幅 232×344 背景图，
+     * 单词/音标/释义等文字叠在其上。这里按「左侧插图 + 右侧文字」布局，
+     * 保证文字不被图片盖住；若图片本身就是整屏则铺满底层。
+     */
+    private void drawWordImages(GraphicsContext g, List<byte[]> blocks) {
+        if (blocks == null || blocks.isEmpty()) return;
+        for (byte[] block : blocks) {
+            BinTcFileParser.Bitmap b = BinTcFileParser.decodeBitmap(block);
+            if (b == null) continue;
+            double cw = CANVAS_W * SCALE;
+            double ch = CANVAS_H * SCALE;
+            if (b.getWidth() >= CANVAS_W && b.getHeight() >= CANVAS_H) {
+                // 整屏背景：铺满画布，文字以白底衬托
+                g.drawImage(toImage(b), 0, 0, cw, ch);
+                g.setFill(Color.color(1, 1, 1, 0.82));
+                g.fillRect(0, 0, cw, ch);
+                g.setFill(Color.BLACK);
+            } else {
+                // 小图：等比缩放后置于左上，留出文字区
+                double fit = Math.min(cw * 0.42 / b.getWidth(), ch * 0.42 / b.getHeight());
+                double w = b.getWidth() * fit;
+                double h = b.getHeight() * fit;
+                g.drawImage(toImage(b), 8, 8, w, h);
+                g.setStroke(Color.color(0.15, 0.15, 0.15, 0.6));
+                g.setLineWidth(1);
+                g.strokeRect(8, 8, w, h);
+            }
         }
     }
 

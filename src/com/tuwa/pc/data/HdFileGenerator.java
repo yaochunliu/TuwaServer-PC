@@ -35,35 +35,82 @@ public final class HdFileGenerator {
 
     /** 一条作品。 */
     public static class PoemItem {
+        /** 条目类型：诗文。 */
+        public static final int KIND_POEM = 0;
+        /** 条目类型：单词。 */
+        public static final int KIND_WORD = 1;
+        /** 条目类型：句子。 */
+        public static final int KIND_SENTENCE = 2;
+
+        private final int kind;
         private final String title;
         private final String author;
         private final String dynasty;
         private final String content;
+        /** 单词类：单词本身 / 音标 / 释义 / 例句(英) / 例句(中)。 */
+        private final String word, phonetic, meaning, exampleEn, exampleCn;
         /** 可选：8B 头 + 1bpp 像素的插图块。 */
         private final byte[] imageBlock;
-        /** 可选：MP3 音频（明文 ID3/帧同步）。 */
+        /** 可选：MP3 音频（明文 ID3/帧同步）。诗文类存为朗读音频，单词类存为单词发音。 */
         private final byte[] audio;
+        /** 可选：单词类的例句发音。 */
+        private final byte[] exampleAudio;
 
         public PoemItem(String title, String author, String dynasty, String content) {
-            this(title, author, dynasty, content, null, null);
+            this(KIND_POEM, title, author, dynasty, content, null, null, null, null, null, null, null, null);
         }
 
         public PoemItem(String title, String author, String dynasty, String content,
                         byte[] imageBlock, byte[] audio) {
+            this(KIND_POEM, title, author, dynasty, content, null, null, null, null, null, imageBlock, audio, null);
+        }
+
+        private PoemItem(int kind, String title, String author, String dynasty, String content,
+                         String word, String phonetic, String meaning, String exampleEn, String exampleCn,
+                         byte[] imageBlock, byte[] audio, byte[] exampleAudio) {
+            this.kind = kind;
             this.title = title == null ? "" : title;
             this.author = author == null ? "" : author;
             this.dynasty = dynasty == null ? "" : dynasty;
             this.content = content == null ? "" : content;
+            this.word = word == null ? "" : word;
+            this.phonetic = phonetic == null ? "" : phonetic;
+            this.meaning = meaning == null ? "" : meaning;
+            this.exampleEn = exampleEn == null ? "" : exampleEn;
+            this.exampleCn = exampleCn == null ? "" : exampleCn;
             this.imageBlock = imageBlock;
             this.audio = audio;
+            this.exampleAudio = exampleAudio;
         }
 
+        /** 构造单词类条目（对齐官方单词书结构：word/phonetic/meaning/例句 + 发音 + 插图）。 */
+        public static PoemItem word(String word, String phonetic, String meaning,
+                                    String exampleEn, String exampleCn,
+                                    byte[] imageBlock, byte[] wordAudio, byte[] exampleAudio) {
+            return new PoemItem(KIND_WORD, word, "", "", "",
+                    word, phonetic, meaning, exampleEn, exampleCn,
+                    imageBlock, wordAudio, exampleAudio);
+        }
+
+        /** 构造句子类条目。 */
+        public static PoemItem sentence(String sentenceId, String content, byte[] audio) {
+            return new PoemItem(KIND_SENTENCE, sentenceId, "", "", content,
+                    null, null, null, null, null, null, audio, null);
+        }
+
+        public int getKind() { return kind; }
         public String getTitle() { return title; }
         public String getAuthor() { return author; }
         public String getDynasty() { return dynasty; }
         public String getContent() { return content; }
+        public String getWord() { return word; }
+        public String getPhonetic() { return phonetic; }
+        public String getMeaning() { return meaning; }
+        public String getExampleEn() { return exampleEn; }
+        public String getExampleCn() { return exampleCn; }
         public byte[] getImageBlock() { return imageBlock; }
         public byte[] getAudio() { return audio; }
+        public byte[] getExampleAudio() { return exampleAudio; }
     }
 
     /**
@@ -116,20 +163,46 @@ public final class HdFileGenerator {
 
         for (PoemItem poem : poems) {
             List<int[]> entries = new ArrayList<>();
-            addStringEntry(entries, area, key, 400, poem.getTitle());
-            addStringEntry(entries, area, key, 401, poem.getAuthor());
-            entries.add(intEntry(area, 402, poems.size()));
-            addStringEntry(entries, area, key, 403, poem.getDynasty());
-            entries.add(intEntry(area, 405, 1));
-            addStringEntry(entries, area, key, 406, "");
-            addStringEntry(entries, area, key, 2000, poem.getContent());
-            // 可选插图（etype=4, eid=4，明文 1bpp 位图块）
-            if (poem.getImageBlock() != null && poem.getImageBlock().length > 8) {
-                entries.add(binaryEntry(area, 4, 4, poem.getImageBlock()));
-            }
-            // 可选朗读音频（etype=4, eid=4，明文 MP3；解析器按块头区分图片/音频）
-            if (poem.getAudio() != null && poem.getAudio().length > 0) {
-                entries.add(binaryEntry(area, 4, 4, poem.getAudio()));
+            if (poem.getKind() == PoemItem.KIND_WORD) {
+                // 单词类：word/phonetic/meaning/例句 + 单词发音 + 例句发音 + 插图
+                addStringEntry(entries, area, key, 0, poem.getWord());
+                addStringEntry(entries, area, key, 1, poem.getPhonetic());
+                addStringEntry(entries, area, key, 2, poem.getMeaning());
+                addStringEntry(entries, area, key, 4, poem.getExampleEn());
+                addStringEntry(entries, area, key, 5, poem.getExampleCn());
+                if (poem.getAudio() != null && poem.getAudio().length > 0) {
+                    entries.add(binaryEntry(area, 4, 3, poem.getAudio()));
+                }
+                if (poem.getExampleAudio() != null && poem.getExampleAudio().length > 0) {
+                    entries.add(binaryEntry(area, 4, 6, poem.getExampleAudio()));
+                }
+                if (poem.getImageBlock() != null && poem.getImageBlock().length > 8) {
+                    entries.add(binaryEntry(area, 3, 11, poem.getImageBlock()));
+                }
+            } else if (poem.getKind() == PoemItem.KIND_SENTENCE) {
+                // 句子类
+                addStringEntry(entries, area, key, 400, poem.getTitle());
+                addStringEntry(entries, area, key, 2000, poem.getContent());
+                if (poem.getAudio() != null && poem.getAudio().length > 0) {
+                    entries.add(binaryEntry(area, 4, 4, poem.getAudio()));
+                }
+            } else {
+                // 诗文类
+                addStringEntry(entries, area, key, 400, poem.getTitle());
+                addStringEntry(entries, area, key, 401, poem.getAuthor());
+                entries.add(intEntry(area, 402, poems.size()));
+                addStringEntry(entries, area, key, 403, poem.getDynasty());
+                entries.add(intEntry(area, 405, 1));
+                addStringEntry(entries, area, key, 406, "");
+                addStringEntry(entries, area, key, 2000, poem.getContent());
+                // 可选插图（etype=4, eid=4，明文 1bpp 位图块）
+                if (poem.getImageBlock() != null && poem.getImageBlock().length > 8) {
+                    entries.add(binaryEntry(area, 4, 4, poem.getImageBlock()));
+                }
+                // 可选朗读音频（etype=4, eid=4，明文 MP3；解析器按块头区分图片/音频）
+                if (poem.getAudio() != null && poem.getAudio().length > 0) {
+                    entries.add(binaryEntry(area, 4, 4, poem.getAudio()));
+                }
             }
             groupEntries.add(entries.toArray(new int[0][]));
         }
@@ -323,6 +396,11 @@ public final class HdFileGenerator {
         }
     }
 
+    /** 对外提供图片转 1bpp 位图块的能力（供 UI 层选择插图时调用）。 */
+    public byte[] readImageBlockPublic(File f) {
+        return readImageBlock(f);
+    }
+
     private static byte[] readFileQuiet(File f) {
         try {
             return f.isFile() ? Files.readAllBytes(f.toPath()) : null;
@@ -332,7 +410,7 @@ public final class HdFileGenerator {
     }
 
     /**
-     * 从纯文本解析作品列表。
+     * 从纯文本解析作品列表（诗文类）。
      * 格式：每行一条，标题|作者|朝代|正文[|图片路径[|音频路径]]，正文里的 \n 写成字面量 \n
      */
     public List<PoemItem> parsePoemsFromText(String text) {
@@ -365,6 +443,33 @@ public final class HdFileGenerator {
                 if (snd != null && snd.length > 0) audio = snd;
             }
             poems.add(new PoemItem(title, author, dynasty, content, imageBlock, audio));
+        }
+        return poems;
+    }
+
+    /**
+     * 从纯文本解析单词类条目。
+     * 格式：每行一条，单词|音标|释义|例句英|例句中[|图片路径[|发音路径[|例句发音路径]]]
+     */
+    public List<PoemItem> parseWordsFromText(String text) {
+        List<PoemItem> poems = new ArrayList<>();
+        if (text == null) return poems;
+        for (String line : text.split("\r?\n")) {
+            if (line == null || line.trim().isEmpty()) continue;
+            String[] parts = line.split("\\|");
+            String word = parts.length > 0 ? parts[0].trim() : "";
+            if (word.isEmpty()) continue;
+            String phonetic = parts.length > 1 ? parts[1].trim() : "";
+            String meaning = parts.length > 2 ? parts[2].trim() : "";
+            String exEn = parts.length > 3 ? parts[3].trim() : "";
+            String exCn = parts.length > 4 ? parts[4].trim() : "";
+            byte[] imageBlock = parts.length > 5 && !parts[5].trim().isEmpty()
+                    ? readImageBlock(new File(parts[5].trim())) : null;
+            byte[] audio = parts.length > 6 && !parts[6].trim().isEmpty()
+                    ? readFileQuiet(new File(parts[6].trim())) : null;
+            byte[] exAudio = parts.length > 7 && !parts[7].trim().isEmpty()
+                    ? readFileQuiet(new File(parts[7].trim())) : null;
+            poems.add(PoemItem.word(word, phonetic, meaning, exEn, exCn, imageBlock, audio, exAudio));
         }
         return poems;
     }
