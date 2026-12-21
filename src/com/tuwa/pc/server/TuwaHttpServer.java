@@ -378,9 +378,50 @@ public class TuwaHttpServer {
             response.put("code", 9);
             response.put("message", "登录成功");
             response.put("token", token);
+            // 【v2.14.5】部分固件直接从登录响应读 base；同时给出本地地址作为兜底。
+            response.put("base", "http://" + (Prefs.get() != null
+                    ? Prefs.get().getHotspotIp() : "192.168.137.1"));
             return sendJsonResponse(output, 200, response);
         }
         return sendJsonResponse(output, 404, new JSONObject().put("error", "Not Found"));
+    }
+
+    /**
+     * 【v2.14.5】设备激活/刷新 token 接口。
+     *
+     * <p>固件从响应的 data.base 读取书籍下载服务器地址（见固件字符串
+     * "base" / "get baseurl failed" / "http://p.s3.tuwa.starot.com"）。
+     * 旧版 PC 服务端没有这个路由，设备拿到 404 后使用固件默认官方 OSS，
+     * 于是 wait/download 列表虽然是本地返回的，后续 /book/v1/*.hd 却跑去官方服务器。
+     * 这里把 base 明确指向热点网关，设备会直接连本机 80 端口下载。</p>
+     *
+     * <p>同时返回两套字段名：安卓端来源用 token/expired；固件 token 模块用
+     * access_token/refresh_token/expires_in/created_at。全部填本地值以兼容不同固件。</p>
+     */
+    private int handleToken(Map<String, String> query, OutputStream output) throws Exception {
+        String sn = query != null ? query.get("sn") : null;
+        if (sn == null || sn.trim().isEmpty()) sn = "";
+        long now = System.currentTimeMillis() / 1000;
+        long ttl = 30 * 86400L;
+        long expired = now + ttl;
+        String token = TokenGenerator.INSTANCE.generateStudyToken(sn, 30);
+        String base = "http://" + (Prefs.get() != null ? Prefs.get().getHotspotIp() : "192.168.137.1");
+
+        JSONObject data = new JSONObject();
+        data.put("token", token);
+        data.put("expired", expired);
+        data.put("base", base);
+        data.put("access_token", token);
+        data.put("refresh_token", token);
+        data.put("expires_in", ttl);
+        data.put("created_at", now);
+
+        JSONObject resp = new JSONObject();
+        resp.put("code", 200);
+        resp.put("message", "请求成功");
+        resp.put("data", data);
+        System.out.println("[wms/token] sn=" + sn + " base=" + base);
+        return sendJsonResponse(output, 200, resp);
     }
 
     private String resolveDeviceSn(String token) {
@@ -410,6 +451,12 @@ public class TuwaHttpServer {
 
     private int handleApi(String method, String path, Map<String, String> query,
                           Map<String, String> headers, String body, OutputStream output) throws Exception {
+        // 【v2.14.5】token 接口在设备鉴权之前调用，不能依赖 Authorization/Prefs，
+        // 放在最前面处理，避免未登录的激活请求被 resolveDeviceSn 误伤。
+        if ("/wms/token".equals(path) || "/wms/token/refresh".equals(path)) {
+            return handleToken(query, output);
+        }
+
         String token = TokenGenerator.INSTANCE.extractToken(headers.get("Authorization"));
         String deviceSn = resolveDeviceSn(token);
 
@@ -458,7 +505,6 @@ public class TuwaHttpServer {
         if ("POST".equals(method) && "/Apiv/Zhuanti/getIdRadioData".equals(path)) {
             return handleZhuantiRadio(output);
         }
-
         System.out.println("[WARN] 404 未匹配路由: " + method + " " + path);
         return sendJsonResponse(output, 404, new JSONObject().put("error", "Not Found"));
     }

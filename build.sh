@@ -3,7 +3,7 @@
 # 产出：dist/TuwaServer/ 目录（含 exe 启动器 + 内置 JRE + 应用 jar）
 set -e
 
-APP_VERSION="2.14.4"   # 每次发版必须递增，与 MainApp.VERSION 保持一致
+APP_VERSION="2.14.5"   # 每次发版必须递增，与 MainApp.VERSION 保持一致
 
 cd "$(dirname "$0")"
 ROOT=$(pwd)
@@ -311,6 +311,19 @@ v2.7 改用与 DNS 劫持相同的、久经考验的网卡层方案：DnsHijack.
   就用它的队列。SN 识别偏差不再导致设备加载不出资源。
 - 顺带修掉 /book/v1/ 使用说明 404：传书时文件名统一用官方惯例「bookId_时间戳.ext」
   （原名含空格会被学习机截断 URL），服务端 handleOss 增加按书名/前缀的多级回退。
+
+【下载仍走官方 OSS（v2.14.5）】
+抓包实证：/wms/wait/download 虽然由本机返回，但响应里的 url 只是相对路径
+「/book/v1/xxx.hd」。固件会把这个路径拼到「下载 base」后面，而 base 来自
+/wms/token 响应的 data.base；旧版 PC 服务端没有这个路由，设备拿不到本地 base，
+回退到固件硬编码的 http://p.s3.tuwa.starot.com，于是下载请求跑去了官方服务器。
+现在：
+- 补齐 /wms/token 与 /wms/token/refresh（GET/POST 都接受），返回
+  data.base = http://热点IP（默认 http://192.168.137.1）；
+- 同时返回 token/expired 与 access_token/refresh_token/expires_in/created_at
+  两套字段，兼容不同固件解析；
+- 登录响应也附带 base 作为兜底；
+- 官方 IP 静态阻断列表补入抓包实测的 p.s3 两个 IP（54.222.112.3/.59）。
 
 【设备下载书籍 404（v2.14.3）】
 学习机请求 /book/v1/使用说明 返回 404：

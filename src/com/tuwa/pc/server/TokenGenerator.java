@@ -1,10 +1,14 @@
 package com.tuwa.pc.server;
 
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Base64;
 import java.util.Random;
 import java.util.UUID;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -41,6 +45,37 @@ public final class TokenGenerator {
         new Random().nextBytes(randomBytes);
         String signaturePart = base64UrlEncode(randomBytes);
         return headerPart + '.' + signaturePart + '.' + payloadB64;
+    }
+
+    /**
+     * 生成 study_v1 JWT（对齐安卓端）。设备激活 /wms/token 与本地接口鉴权都用它，
+     * 关键是 payload 里带 sn，resolveDeviceSn 才能识别真实设备。
+     */
+    public String generateStudyToken(String sn, int days) {
+        if (sn == null) sn = "";
+        try {
+            long nowMs = System.currentTimeMillis();
+            long expSec = (nowMs / 1000) + (days * 86400L);
+            JSONObject header = new JSONObject();
+            header.put("alg", "HS512");
+            header.put("typ", "JWT");
+            JSONObject payload = new JSONObject();
+            payload.put("created", nowMs);
+            payload.put("id", 14858);
+            payload.put("sn", sn);
+            payload.put("rid", 16737);
+            payload.put("type", "study_v1");
+            payload.put("exp", expSec);
+            String h = base64UrlEncode(header.toString().getBytes(StandardCharsets.UTF_8));
+            String p = base64UrlEncode(payload.toString().getBytes(StandardCharsets.UTF_8));
+            String signingInput = h + "." + p;
+            Mac mac = Mac.getInstance("HmacSHA512");
+            mac.init(new SecretKeySpec("local_tuwa_fake_key".getBytes(StandardCharsets.UTF_8), "HmacSHA512"));
+            String s = base64UrlEncode(mac.doFinal(signingInput.getBytes(StandardCharsets.UTF_8)));
+            return h + "." + p + "." + s;
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
     }
 
     public boolean isValidToken(String token) {

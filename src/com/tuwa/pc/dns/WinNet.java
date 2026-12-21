@@ -200,6 +200,8 @@ public final class WinNet {
             "120.232.129.89",   // yunstudy.koo6.cn 登录服
             "47.98.116.42",     // p.s3.tuwa.starot.com（旧）
             "101.67.62.109",    // p.s3.tuwa.starot.com（当前）
+            "54.222.112.3",     // p.s3.tuwa.starot.com（抓包实测下载目标）
+            "54.222.112.59",    // p.s3.tuwa.starot.com（DNS 应答 A 记录）
             "54.222.100.48",    // t.s3.tuwa.starot.com 音频
             "54.222.114.53",
             "54.222.114.65",

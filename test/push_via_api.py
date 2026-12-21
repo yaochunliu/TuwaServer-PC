@@ -171,8 +171,10 @@ except RuntimeError:
     # 本地 commit sha 与远端生成的 sha 可能不同（作者/日期格式差异），需用上传返回的 sha
     raise
 
+# 更新 ref（TARGET_REF 传 refs/heads/main 形式，API 路径需去掉 refs/ 前缀）
+ref_path = TARGET_REF[len("refs/"):] if TARGET_REF.startswith("refs/") else TARGET_REF
 print(f"更新 ref {TARGET_REF} -> {new_sha}")
-gh_json(API + f"/refs/{TARGET_REF}", "-X", "PATCH", input_bytes=json.dumps({
+gh_json(API + f"/refs/{ref_path}", "-X", "PATCH", input_bytes=json.dumps({
     "sha": new_sha,
     "force": False,
 }).encode())
