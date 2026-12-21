@@ -1138,7 +1138,7 @@ int main(int argc, char **argv) {
     }
     if (!load_pcap()) { system("pause"); return 1; }
 
-    printf("=== DnsHijack 网卡层劫持引擎 v2.14.6（SYN阶段主动RST / SYN-ACK补发 / ACK兼容 / 抓包缓冲） ===\n");
+    printf("=== DnsHijack 网卡层劫持引擎 v2.14.7（出站阻断全量劫持 / SYN阶段主动RST / SYN-ACK补发 / ACK兼容 / 抓包缓冲） ===\n");
     printf("DNS 应答 A 记录(热点IP): %s\n", g_hotspot_ip_str);
     printf("DNS 来源过滤: 只劫持 %d.%d.%d.x 网段查询\n",
            (g_hotspot_net3 >> 16) & 0xFF, (g_hotspot_net3 >> 8) & 0xFF, g_hotspot_net3 & 0xFF);

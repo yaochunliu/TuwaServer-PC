@@ -270,6 +270,8 @@ public final class WinNet {
         if (!blockedIps.add(ip)) return true;   // 已建过
         runCapture("netsh", "advfirewall", "firewall", "delete", "rule",
                 "name=TuwaServer-ProxyBlockIP-" + ip);
+        runCapture("netsh", "advfirewall", "firewall", "delete", "rule",
+                "name=TuwaServer-ProxyBlockOut-" + ip);
         String subnet = hotspotSubnet;
         if (subnet != null && !subnet.isEmpty()) {
             // 入站阻断：官方服务器 → 学习机 的 80 端口回包
@@ -284,6 +286,20 @@ public final class WinNet {
                     "dir=in", "action=block", "protocol=TCP", "remoteport=80",
                     "remoteip=" + ip);
         }
+
+        // 【v2.14.7 关键修复】出站阻断：学习机 → 官方 IP:80 的 SYN 根本出不了公网。
+        // 为什么入站规则不够：Npcap 抓包在 NDIS 层、比 Windows 防火墙底层，且 ICS NAT
+        // 把学习机 SYN 的源地址改写成 PC 物理 IP，入站规则按源 IP/端口匹配不可靠；
+        // 真实 SYN-ACK 仍会抢答。出站方向按「目标 IP + 目标端口」匹配——目标 IP 经
+        // ICS NAT 转发时不会被改写，规则可稳定命中，把 SYN 拦在本机。
+        // 效果：真实服务器收不到 SYN → 不回 SYN-ACK → 无竞态 → 只有网卡层伪造的
+        // SYN-ACK（Npcap 直接注入 NDIS，不经防火墙出站规则）被学习机接受，
+        // 所有官方目标的连接都稳定落到本地 127.0.0.1:80。
+        // 本机访问 127.0.0.1:80 的代理后端不受影响（目标不是公网官方 IP）。
+        runCapture("netsh", "advfirewall", "firewall", "add", "rule",
+                "name=TuwaServer-ProxyBlockOut-" + ip,
+                "dir=out", "action=block", "protocol=TCP",
+                "remoteport=80", "remoteip=" + ip);
         if (lastExitCode != 0) {
             blockedIps.remove(ip);
             return false;
@@ -340,10 +356,14 @@ public final class WinNet {
         for (String ip : OFFICIAL_SERVER_IPS) {
             runCapture("netsh", "advfirewall", "firewall", "delete", "rule",
                     "name=TuwaServer-ProxyBlockIP-" + ip);
+            runCapture("netsh", "advfirewall", "firewall", "delete", "rule",
+                    "name=TuwaServer-ProxyBlockOut-" + ip);
         }
         for (String ip : new java.util.ArrayList<String>(blockedIps)) {
             runCapture("netsh", "advfirewall", "firewall", "delete", "rule",
                     "name=TuwaServer-ProxyBlockIP-" + ip);
+            runCapture("netsh", "advfirewall", "firewall", "delete", "rule",
+                    "name=TuwaServer-ProxyBlockOut-" + ip);
         }
         blockedIps.clear();
     }
