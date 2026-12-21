@@ -3,7 +3,7 @@
 # 产出：dist/TuwaServer/ 目录（含 exe 启动器 + 内置 JRE + 应用 jar）
 set -e
 
-APP_VERSION="2.14.8"   # 每次发版必须递增，与 MainApp.VERSION 保持一致
+APP_VERSION="2.15.0"   # 每次发版必须递增，与 MainApp.VERSION 保持一致
 
 cd "$(dirname "$0")"
 ROOT=$(pwd)
@@ -311,6 +311,22 @@ v2.7 改用与 DNS 劫持相同的、久经考验的网卡层方案：DnsHijack.
   就用它的队列。SN 识别偏差不再导致设备加载不出资源。
 - 顺带修掉 /book/v1/ 使用说明 404：传书时文件名统一用官方惯例「bookId_时间戳.ext」
   （原名含空格会被学习机截断 URL），服务端 handleOss 增加按书名/前缀的多级回退。
+
+【拦截机制整体回退到 v2.10.2 稳定版（v2.15.0）】
+用户实测 D:\TuwaServer-PC-v2.10 可稳定拦截。对照 git 历史 1831977（v2.10.2，
+即 v2.10.1 安装包对应源码）逐文件比对发现：稳定版只使用「纯 DNS 劫持 +
+v2.7 网卡层 TCP 透明代理（伪造 SYN-ACK，后端桥接 127.0.0.1:80）」一套机制。
+v2.14.1 起删掉原有的热点网卡出站 80 阻断，改为按官方 IP 精确阻断，并陆续加入
+入站/出站 IP 阻断、SYN 阶段 RST、入站 RST、路由层预绑定官方 IP、keep-alive，
+真机表现为「重启正常、刷新走官方或被截断、删除不稳定」——这些增强彼此打架，
+反而制造 SYN-ACK 竞态。实测 netsh advfirewall 根本不支持 interface= 参数
+（报"指定的接口类型无效"），按官方 IP 的阻断规则又挡不住 CDN 轮换与 ICS NAT 转发。
+现在：把拦截基础设施（native/dnshijack.c、WinNet、DnsHijackManager、
+TcpTakeover、MainApp 启动接线、TuwaHttpServer 连接处理）完整回退到 v2.10.2 状态，
+v2.14.x 新增的业务功能（书目管理集成传资源、图片解析预览、分层新建 HD/TC、
+纯文本电子书、/wms/token 本地 base、下载路径回退、clientIp 推送队列关联）全部保留。
+HTTP 恢复单请求短连接（Connection: close，线程池 8），与 v2.7 引擎
+「后端 EOF → 发 FIN」状态机一致。
 
 【重启后正常、刷新又失败、删除不稳定（v2.14.8）】
 逐连接比对日志确认：出现"SYN阶段RST"的连接 100% 有"转发请求"并返回 [LOCAL] 200，

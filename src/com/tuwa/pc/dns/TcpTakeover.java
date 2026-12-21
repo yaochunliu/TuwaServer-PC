@@ -56,37 +56,6 @@ public final class TcpTakeover {
     }
 
     /**
-     * 【v2.14.6】启动时预绑定已知官方 IP —— 对标安卓 TUN 的"预置路由"。
-     *
-     * <p>不再等 DnsHijack 抓到连接才动态接管（那样首次连接仍会走公网）。
-     * 把静态列表里的官方 IP 一次性绑到 KM-TEST 环回网卡，学习机开机后
-     * 缓存的这些 IP 直连时，包在 Windows 路由层就被本机协议栈接住，交给
-     * 0.0.0.0:80 的本地 HTTP 服务，根本到不了公网，也就没有 SYN-ACK 竞态。</p>
-     *
-     * <p>异步执行：绑定会起 PowerShell，不能卡住 UI 线程。返回后由日志观察结果。</p>
-     */
-    public void prebindKnownIps() {
-        if (!running) return;
-        executor.execute(() -> doPrebindKnownIps());
-    }
-
-    private void doPrebindKnownIps() {
-        if (!weakHostOn) {
-            enableWeakHost(true);
-            weakHostOn = true;
-        }
-        List<String> candidates = new ArrayList<>();
-        for (String ip : WinNet.getOfficialServerIps()) {
-            if (isPublicIp(ip) && !takenOver.contains(ip)) candidates.add(ip);
-        }
-        if (candidates.isEmpty()) return;
-        List<String> ok = WinNet.addSecondaryIps(null, candidates);
-        for (String ip : ok) takenOver.add(ip);
-        log.accept("[TCP接管] 已预绑定 " + ok.size() + "/" + candidates.size()
-                + " 个已知官方 IP 到本机环回网卡（路由层确定性接管，首次连接不再走公网）");
-    }
-
-    /**
      * 发现一个学习机正在连接的目标 IP。异步处理（绑 IP 会起 PowerShell，不能卡抓包日志线程）。
      * @param ip  目标公网 IP
      * @param port 目标端口（仅 80 会被接管）

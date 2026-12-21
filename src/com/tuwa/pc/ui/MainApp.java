@@ -57,7 +57,7 @@ import com.tuwa.pc.server.TuwaHttpServer;
  */
 public class MainApp extends Application {
 
-    public static final String VERSION = "2.14.8";
+    public static final String VERSION = "2.15.0";
 
     private File dataDir;
     private File booksDir;
@@ -644,12 +644,8 @@ public class MainApp extends Application {
         // （PC 自己发给本机绑定 IP 的查询不走防火墙，所以日志里只有本机流量）
         String fwErr = WinNet.ensureFirewallRules(p.getHotspotIp());
         log(fwErr == null
-                ? "防火墙：已放行入站 UDP 53 / TCP 80，并已阻断官方服务器 IP 回包（防真实服务器抢先应答）"
+                ? "防火墙：已放行入站 UDP 53 / TCP 80，并阻断热点网卡公网 80 直连（防 TCP 代理应答竞争）"
                 : "[警告] " + fwErr);
-        int preblocked = WinNet.getLastPreblockedCount();
-        if (preblocked > 0) {
-            log("防火墙：已按官方域名解析预建 " + preblocked + " 条 IP 阻断规则（学习机连不上官方服务器）");
-        }
         if (WinNet.lastError != null && !WinNet.lastError.isEmpty()) {
             log("[警告] " + WinNet.lastError);
             WinNet.lastError = "";
@@ -715,7 +711,7 @@ public class MainApp extends Application {
         log("=== 服务已启动 ===");
         log("HTTP: 0.0.0.0:" + httpPort);
         if (dnsOk) {
-            log("版本: v" + VERSION + "（DNS 劫持 + SYN阶段同步RST修复抢答 + 本地连接keep-alive复用 + 出站阻断 + 路由层接管 + 书目管理集成传资源 + 图片解析预览 + 分层新建HD/TC + /wms/token本地base）");
+            log("版本: v" + VERSION + "（拦截机制回退至 v2.10.2 稳定版 + 书目管理集成传资源 + 图片解析预览 + 分层新建HD/TC + 纯文本电子书 + /wms/token本地base）");
             log("DNS 模式: " + (universal ? "万能劫持（所有域名 → " + p.getHotspotIp() + "）" : "白名单劫持（仅途蛙/NTP 域名）"));
             log("DNS:  " + dnsServer.bindAddresses() + " （UDP）");
             log("DNS:  " + dnsServer.tcpBindAddresses() + " （TCP）");
@@ -729,40 +725,20 @@ public class MainApp extends Application {
         }
         log("书籍目录: " + booksDir.getAbsolutePath());
 
-        // 【v2.14.6】启用对标安卓 TUN 的「路由层确定性接管」：把已知官方 IP 绑到本机
-        // 环回网卡 + 开热点网卡弱主机收发，学习机用缓存 IP 直连时包在路由层被本机协议栈
-        // 接住，交给 0.0.0.0:80 本地服务——不再有真实服务器 SYN-ACK 抢答的竞态。
-        //
-        // 历史：v2.7 曾因"ICS NAT 在网卡入口转走公网包，实测无效"弃用本方案。但排查发现
-        // TcpTakeover 从未真正生效——MainApp 一直用两参 DnsHijackManager 构造
-        // （tcpTargetSink=null），且 CONN_LINE 正则只匹配旧版 [连接]，而 dnshijack.c
-        // 早已改输出 [TCP代理]，双重失配导致它从未被驱动过。v2.14.6 修正正则、接线并
-        // 增加启动预绑定，让它真正跑起来。Npcap TCP 代理保留作兜底（两者后端同为本地 80，
-        // 不会连到官方），双保险。
+        // 【v2.15.0】拦截机制回退到 v2.10.2 稳定版：纯 DNS 劫持 + 网卡层 TCP 透明代理。
+        // v2.14.1~2.14.8 陆续加入的「按官方 IP 入站/出站阻断、SYN 阶段 RST、入站 RST、
+        // 路由层预绑定 IP、keep-alive」经真机验证反而造成 SYN-ACK 竞态（重启正常、刷新失败）。
+        // v2.10.2 的 v2.7 引擎只用一套伪造应答，实测可持续稳定拦截，故整体回退基础设施。
         if (tcpTakeover != null) { tcpTakeover.stop(); tcpTakeover = null; }
         final String hotspotIp = p.getHotspotIp();
-        tcpTakeover = new TcpTakeover(hotspotIp, msg -> Platform.runLater(() -> log(msg)));
-        tcpTakeover.start();
-        log("[TCP接管] 路由层确定性接管已启动（对标安卓 TUN，本机即官方 IP）");
+        log("[TCP代理] 公网 :80 连接由网卡层接管到本机（v2.7 稳定机制），无需绑 IP。");
 
-        // 【v2.4】服务起来后自动拉起网卡层劫持引擎（DnsHijack.exe，含 TCP 代理）。
+        // 【v2.4】服务起来后自动拉起网卡层劫持引擎（DnsHijack.exe，v2.7 含 TCP 代理）。
         // 顺序很关键：必须先有 HTTP 监听 + 防火墙放行，再开 DnsHijack，学习机
         // 重新联网时的 DNS 查询 / TCP 连接才能被抓到并应答到本地。子进程输出转到此日志区。
-        // 【v2.14.6】三参构造：把 DnsHijack 发现的公网目标 IP 交给 TcpTakeover 动态接管。
         if (dnsHijack != null) dnsHijack.stop(); // 防止重复启动残留
-        final TcpTakeover tk = tcpTakeover;
-        dnsHijack = new DnsHijackManager(appDir, msg -> Platform.runLater(() -> log(msg)),
-                target -> {
-                    int colon = target.lastIndexOf(':');
-                    if (colon > 0) {
-                        try {
-                            tk.offer(target.substring(0, colon), Integer.parseInt(target.substring(colon + 1)));
-                        } catch (NumberFormatException ignored) { }
-                    }
-                });
+        dnsHijack = new DnsHijackManager(appDir, msg -> Platform.runLater(() -> log(msg)));
         dnsHijack.start(hotspotIp);
-        // 预绑定已知官方 IP（对标安卓预置路由），异步执行避免卡 UI。
-        tcpTakeover.prebindKnownIps();
 
         // 统计刷新
         Thread statsThread = new Thread(() -> {

@@ -59,7 +59,7 @@ public class TuwaHttpServer {
     // JVM 退出约 30 秒。daemon 线程则随 JVM 一起结束，关窗口/退出不再被挂起。
     // 【v2.14.8】keep-alive 后连接长期占用线程，从 8 扩到 32，
     // 避免设备连接池（约 12 个并发端口）占满线程池导致新连接无人处理。
-    private final ExecutorService threadPool = Executors.newFixedThreadPool(32, r -> {
+    private final ExecutorService threadPool = Executors.newFixedThreadPool(8, r -> {
         Thread t = new Thread(r, "TuwaServer-Worker");
         t.setDaemon(true);
         return t;
@@ -181,78 +181,68 @@ public class TuwaHttpServer {
     // ------------------------------------------------------------------
 
     private void handleClient(Socket socket) {
-        // 【v2.14.8】keep-alive：在同一个 socket 上循环处理多个请求。
-        // 设备（okhttp）连接池会复用连接；此前每次响应后 C 层发 FIN、服务端 close，
-        // 导致设备每次刷新列表都要新建 TCP 连接、每次都重新触发 SYN-ACK 竞态。
-        // 保持连接后，第一条成功落到本地的连接被设备持续复用，后续请求全程 [LOCAL]。
+        // 【v2.15.0】回退到 v2.10.2 稳定版的单请求短连接模型：
+        // v2.14.8 的 keep-alive 让后端 socket 长期不 EOF，与 v2.7 引擎的
+        // 「后端 EOF → 发 FIN」状态机不同步，反而加剧连接状态混乱。
+        // 保留 v2.14.4 的 clientIp 记录（推送队列按 IP 关联需要）。
         try {
             socket.setSoTimeout(30000);
             BufferedReader input = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
             OutputStream output = socket.getOutputStream();
             String clientIp = socket.getInetAddress() != null
                     ? socket.getInetAddress().getHostAddress() : null;
+            String requestLine = input.readLine();
+            if (requestLine == null) return;
+            String[] parts = requestLine.split(" ");
+            if (parts.length < 2) return;
+            String method = parts[0];
+            String rawPath = parts[1];
 
-            while (running.get()) {
-                String requestLine = input.readLine();
-                if (requestLine == null) break;             // 对端关闭
-                if (requestLine.isEmpty()) continue;        // 空闲探测/伪唤醒，继续等
-                String[] parts = requestLine.split(" ");
-                if (parts.length < 2) break;
-                String method = parts[0];
-                String rawPath = parts[1];
-
-                Map<String, String> headers = new LinkedHashMap<>();
-                String line;
-                while ((line = input.readLine()) != null && line.length() > 0) {
-                    int colonIndex = line.indexOf(':');
-                    if (colonIndex > 0) {
-                        headers.put(line.substring(0, colonIndex).trim(), line.substring(colonIndex + 1).trim());
-                    }
+            Map<String, String> headers = new LinkedHashMap<>();
+            String line;
+            while ((line = input.readLine()) != null && line.length() > 0) {
+                int colonIndex = line.indexOf(':');
+                if (colonIndex > 0) {
+                    headers.put(line.substring(0, colonIndex).trim(), line.substring(colonIndex + 1).trim());
                 }
-
-                int contentLength = 0;
-                String clStr = headers.get("Content-Length");
-                if (clStr != null) {
-                    try {
-                        contentLength = Integer.parseInt(clStr.trim());
-                    } catch (Exception ignored) {
-                    }
-                }
-                String body = "";
-                if (contentLength > 0) {
-                    char[] buffer = new char[contentLength];
-                    int read = 0;
-                    while (read < contentLength) {
-                        int r = input.read(buffer, read, contentLength - read);
-                        if (r == -1) break;
-                        read += r;
-                    }
-                    body = new String(buffer, 0, read);
-                }
-
-                String hostHeader = headers.get("Host");
-                String host = "";
-                if (hostHeader != null) {
-                    int ci = hostHeader.indexOf(':');
-                    host = ci > 0 ? hostHeader.substring(0, ci) : hostHeader;
-                }
-
-                requestCount.incrementAndGet();
-                // 【v2.14.4】记录来源 IP：SN 识别失败时用于按 IP 关联推送队列
-                Database.setClientIp(clientIp);
-                int statusCode = routeRequest(method, rawPath, host, headers, body, output);
-
-                String pathOnly = rawPath.contains("?") ? rawPath.substring(0, rawPath.indexOf('?')) : rawPath;
-                fireLog(clientIp != null ? clientIp : "",
-                        method, "[LOCAL] " + pathOnly, statusCode, host, "local");
-                output.flush();
-
-                // 客户端显式要求 close 时不再复用
-                String connHeader = headers.get("Connection");
-                if (connHeader != null && "close".equalsIgnoreCase(connHeader.trim())) break;
             }
-        } catch (java.net.SocketTimeoutException ignored) {
-            // 空闲超时：正常结束（设备轮询间隔内有复用则不会触发）
+
+            int contentLength = 0;
+            String clStr = headers.get("Content-Length");
+            if (clStr != null) {
+                try {
+                    contentLength = Integer.parseInt(clStr.trim());
+                } catch (Exception ignored) {
+                }
+            }
+            String body = "";
+            if (contentLength > 0) {
+                char[] buffer = new char[contentLength];
+                int read = 0;
+                while (read < contentLength) {
+                    int r = input.read(buffer, read, contentLength - read);
+                    if (r == -1) break;
+                    read += r;
+                }
+                body = new String(buffer, 0, read);
+            }
+
+            String hostHeader = headers.get("Host");
+            String host = "";
+            if (hostHeader != null) {
+                int ci = hostHeader.indexOf(':');
+                host = ci > 0 ? hostHeader.substring(0, ci) : hostHeader;
+            }
+
+            requestCount.incrementAndGet();
+            // 【v2.14.4】记录来源 IP：SN 识别失败时用于按 IP 关联推送队列
+            Database.setClientIp(clientIp);
+            int statusCode = routeRequest(method, rawPath, host, headers, body, output);
+
+            String pathOnly = rawPath.contains("?") ? rawPath.substring(0, rawPath.indexOf('?')) : rawPath;
+            fireLog(clientIp != null ? clientIp : "",
+                    method, "[LOCAL] " + pathOnly, statusCode, host, "local");
+            output.flush();
         } catch (Exception e) {
             try {
                 String errMsg = e.getMessage() != null ? e.getMessage().replace("\"", "'") : "unknown";
@@ -1238,7 +1228,7 @@ public class TuwaHttpServer {
             h.append("Server: AliyunOSS\r\n");
             h.append("Date: ").append(dateStr).append("\r\n");
             // 【v2.14.8】keep-alive：Content-Length 已明确，回复后保持连接供设备复用
-            h.append("Connection: keep-alive\r\n\r\n");
+            h.append("Connection: close\r\n\r\n");
             output.write(h.toString().getBytes(StandardCharsets.UTF_8));
 
             if (!"HEAD".equals(method)) {
@@ -1280,7 +1270,7 @@ public class TuwaHttpServer {
             sb.append("Content-Type: application/json; charset=utf-8\r\n");
             sb.append("Content-Length: ").append(body.length).append("\r\n");
             // 【v2.14.8】keep-alive：JSON 响应保持连接，供设备连接池复用，避免每次新建连接触发 SYN-ACK 竞态
-            sb.append("Connection: keep-alive\r\n");
+            sb.append("Connection: close\r\n");
             sb.append("Server: AliyunOSS\r\n");
             sb.append("\r\n");
             output.write(sb.toString().getBytes(StandardCharsets.UTF_8));

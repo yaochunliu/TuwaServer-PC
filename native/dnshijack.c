@@ -70,7 +70,6 @@ typedef int     (*fn_compile)(pcap_t *, bpf_program_t *, const char *, int, unsi
 typedef int     (*fn_setfilter)(pcap_t *, bpf_program_t *);
 typedef int     (*fn_next_ex)(pcap_t *, pcap_pkthdr_t **, const u_char **);
 typedef int     (*fn_sendpacket)(pcap_t *, const u_char *, int);
-typedef int     (*fn_setbuff)(pcap_t *, int);
 typedef void    (*fn_close)(pcap_t *);
 typedef const char *(*fn_geterr)(pcap_t *);
 typedef int     (*fn_datalink)(pcap_t *);
@@ -82,7 +81,6 @@ static fn_compile    p_compile;
 static fn_setfilter  p_setfilter;
 static fn_next_ex    p_next_ex;
 static fn_sendpacket p_sendpacket;
-static fn_setbuff    p_setbuff;
 static fn_close      p_close;
 static fn_geterr     p_geterr;
 static fn_datalink   p_datalink;
@@ -148,8 +146,6 @@ static int load_pcap(void) {
     BIND(geterr,       "pcap_geterr")
     BIND(datalink,     "pcap_datalink")
 #undef BIND
-    /* 可选：加大内核抓包缓冲，降低热点网卡高负载时丢失第三次 ACK / HTTP 数据包的概率 */
-    p_setbuff = (fn_setbuff)GetProcAddress(h, "pcap_setbuff");
     return 1;
 }
 
@@ -201,7 +197,6 @@ typedef struct {
     int state;
     int fin_sent;
     int logged_req;         /* v2.10.2：每个连接只打印一次请求行，便于定位 */
-    int synack_retries;     /* v2.12.1：伪造 SYN-ACK 丢失时补发次数 */
     /* 后端 socket -> 127.0.0.1:80 */
     SOCKET backend;
     int backend_eof;
@@ -340,66 +335,6 @@ static void tcp_release(TcpConn *c) {
     memset(c, 0, sizeof(*c));
 }
 
-/* 【v2.14.2】向真实服务器发 RST，掐断它的半开连接。
- *
- * 背景：学习机的 SYN 会被 ICS 转发到公网，真实服务器回一个 SYN-ACK；
- *       同时网卡层也在伪造一个 SYN-ACK。两者竞争，谁先到学习机就由谁接管。
- *       Windows 移动热点的 ICS 转发走内核态 NAT，出站防火墙规则对源地址
- *       已被改写的转发流量命中不了，靠防火墙并不稳妥。
- *
- * 做法：伪造一个源 IP = 学习机、目标 = 真实服务器的 RST 包。
- *       真实服务器收到 RST 立即关闭半开连接，来不及回 SYN-ACK，
- *       学习机就只会收到网卡层伪造的那一个。
- *       RST 的 seq 取学习机的当前序号（cli_seq-1，即刚发出的 SYN 的序号），
- *       ack 字段对 RST 无意义（RFC 793：RST 段不校验 ack）。
- */
-static void send_rst_to_server(pcap_t *h, const u_char *cli_ip, uint16_t cli_port,
-                               const u_char *srv_ip, uint16_t srv_port,
-                               const u_char *cli_mac, const u_char *gw_mac,
-                               uint32_t seq) {
-    u_char out[1600];
-    u_char *oip, *otcp;
-    uint16_t total, cs, tcs;
-    int out_len;
-
-    if (!h) return;
-    memset(out, 0, sizeof(out));
-    memcpy(out,     gw_mac, 6);   /* dst MAC = 网关（RST 由学习机发出，经网关转发） */
-    memcpy(out + 6, cli_mac, 6);  /* src MAC = 学习机 */
-    out[12] = 0x08; out[13] = 0x00;
-
-    oip = out + 14;
-    total = (uint16_t)(20 + 20);
-    oip[0] = 0x45; oip[1] = 0;
-    oip[2] = (total >> 8) & 0xFF; oip[3] = total & 0xFF;
-    oip[4] = 0x12; oip[5] = 0x34;
-    oip[6] = 0x40; oip[7] = 0;
-    oip[8] = 64; oip[9] = 6;
-    oip[10] = 0; oip[11] = 0;
-    memcpy(oip + 12, cli_ip, 4);  /* 源 IP = 学习机（冒充） */
-    memcpy(oip + 16, srv_ip, 4);  /* 目的 IP = 真实服务器 */
-    cs = ip_checksum(oip, 20);
-    oip[10] = (cs >> 8) & 0xFF; oip[11] = cs & 0xFF;
-
-    otcp = out + 34;
-    otcp[0] = (cli_port >> 8) & 0xFF; otcp[1] = cli_port & 0xFF;
-    otcp[2] = (srv_port >> 8) & 0xFF; otcp[3] = srv_port & 0xFF;
-    otcp[4] = (seq >> 24) & 0xFF; otcp[5] = (seq >> 16) & 0xFF;
-    otcp[6] = (seq >> 8) & 0xFF;  otcp[7] = seq & 0xFF;
-    otcp[8] = 0; otcp[9] = 0; otcp[10] = 0; otcp[11] = 0;
-    otcp[12] = 0x50;              /* data offset = 5 */
-    otcp[13] = 0x04;              /* RST */
-    otcp[14] = 0; otcp[15] = 0;
-    otcp[16] = 0; otcp[17] = 0;
-    otcp[18] = 0; otcp[19] = 0;
-    tcs = tcp_checksum(cli_ip, srv_ip, otcp, 20);
-    otcp[16] = (tcs >> 8) & 0xFF; otcp[17] = tcs & 0xFF;
-
-    out_len = 54;
-    if (out_len < 60) out_len = 60;
-    p_sendpacket(h, out, out_len);
-}
-
 static TcpConn *tcp_new(void) {
     int i;
     DWORD now = GetTickCount();
@@ -515,22 +450,13 @@ static void handle_tcp(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char *pkt) {
     if (has_syn && !has_ack) {
         c = tcp_find(ip + 12, sport, ip + 16, dport);
         if (c && c->state == ST_SYN_RCV) {
-            /* SYN 重传：重发 SYN-ACK（seq 必须是 ISN，不是 ISN+1）。
-               v2.12.1：更新发包 handle/MAC，避免同一 SYN 被多块网卡抓到时
-               一直从错误网卡回包，设备永远收不到 SYN-ACK。 */
-            c->handle = h;
-            memcpy(c->cli_mac, eth + 6, 6);
-            memcpy(c->gw_mac,  eth,     6);
-            c->cli_win = win;
+            /* SYN 重传：重发 SYN-ACK（seq 必须是 ISN，不是 ISN+1） */
             {
                 uint32_t saved = c->srv_seq;
                 c->srv_seq = c->srv_isn;
                 send_tcp_pkt(c->handle, c, 0x12, NULL, 0);
                 c->srv_seq = saved;
             }
-            if (!g_quiet)
-                printf("[TCP代理] 收到 SYN 重传，从当前抓包网卡重发 SYN-ACK\n");
-            fflush(stdout);
             LeaveCriticalSection(&g_tcp_cs);
             return;
         }
@@ -558,23 +484,9 @@ static void handle_tcp(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char *pkt) {
             send_tcp_pkt(h, c, 0x12, NULL, 0);   /* SYN-ACK, seq=Y */
             c->srv_seq = saved;
         }
-        /* 【v2.14.8 关键修复】在 SYN 阶段同步向真实服务器发 RST，从源头阻止它回 SYN-ACK。
-           v2.14.6/2.14.7 把 RST 设成 pending 交给 pump 线程延迟 12ms 发，
-           但设备若先收到真实 SYN-ACK 会回 RST，handle_tcp 的 has_rst 分支立刻
-           tcp_release(c)，pump 再也来不及发——日志里失败连接（无"转发请求"的）
-           全部是"握手完成后没有 SYN阶段RST"的模式，吻合度 100%。
-           改为在抓包回调里同步直接注入 RST，不再依赖 pump 调度与连接存活。
-           seq = cli_isn+1（客户端 SYN 的下一序号），对 SYN-RECEIVED 的服务器
-           落在接收窗口内，必被接受。 */
-        send_rst_to_server(h, c->cli_ip, c->cli_port,
-                           c->srv_ip, c->srv_port,
-                           c->cli_mac, c->gw_mac, c->cli_isn + 1);
-        if (!g_quiet) {
+        if (!g_quiet)
             printf("[TCP代理] %d.%d.%d.%d → %d.%d.%d.%d:80  已应答SYN-ACK，接管到本地\n",
                    ip[12], ip[13], ip[14], ip[15], ip[16], ip[17], ip[18], ip[19]);
-            printf("[TCP代理] 已向真实服务器 %d.%d.%d.%d:80 发RST（SYN阶段同步，掐断抢答）\n",
-                   ip[16], ip[17], ip[18], ip[19]);
-        }
         fflush(stdout);
         LeaveCriticalSection(&g_tcp_cs);
         return;
@@ -596,27 +508,20 @@ static void handle_tcp(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char *pkt) {
        后面的数据分支会一并处理。
        【v2.10.2】原来要求 pack 严格等于 srv_isn+1；若第三次纯 ACK 的抓包偶发丢失，
        后续带数据的 ACK 也会被卡在 SYN_RCV，请求永远不转发。改为 >= 并在数据分支补做握手。 */
-    if (c->state == ST_SYN_RCV && has_ack && !has_fin) {
-        /* v2.12.1：不再要求 pack 严格等于本地 ISN+1。
-           真实服务器 SYN-ACK 竞争或第三次 ACK 抓包丢失时，设备回的 ACK 可能
-           对应另一 ISN；旧逻辑直接丢弃，表现为"日志有 SYN-ACK、没有请求"。
-           这里一律按已建立处理，并用本地发送基点初始化窗口，避免不可信的
-           pack 让 inflight 变成巨值、响应永远发不出去。 */
-        if (pack < c->srv_isn + 1 && !g_quiet) {
-            printf("[TCP代理] 兼容处理：握手 ACK=%u 低于本地 ISN+1=%u，按已建立继续\n",
-                   pack, c->srv_isn + 1);
-            fflush(stdout);
-        }
+    if (c->state == ST_SYN_RCV && has_ack && !has_fin &&
+        pack >= c->srv_isn + 1) {
         c->state = ST_ESTAB;
-        c->srv_ack = c->srv_seq;   /* = srv_isn+1 */
+        /* SYN-ACK 已被客户端确认：初始化发送窗口基点，否则 inflight=srv_seq-0
+           会变成 ISN 量级的巨值，导致响应永远发不出去。 */
+        c->srv_ack = pack;
         tcp_connect_backend(c);
     }
 
     /* ---- 客户端数据：转发到后端，并回 ACK ---- */
     /* 【v2.10.2】第三次 ACK 没抓到时，带数据的 ACK 也要能完成握手 */
-    if (plen > 0 && c->state == ST_SYN_RCV && has_ack) {
+    if (plen > 0 && c->state == ST_SYN_RCV && has_ack && pack >= c->srv_isn + 1) {
         c->state = ST_ESTAB;
-        c->srv_ack = c->srv_seq;
+        c->srv_ack = pack;
         tcp_connect_backend(c);
     }
     if (plen > 0 && (c->state == ST_ESTAB || c->state == ST_CLI_FIN)) {
@@ -640,96 +545,14 @@ static void handle_tcp(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char *pkt) {
         c->state = ST_CLOSE;
     }
 
-    /* ---- 客户端 ACK：更新发送窗口 ----
-       只接受不低于本地 ISN+1 的序号；真实服务器应答竞争时设备可能确认
-       另一个 ISN，若直接覆盖会让 inflight=srv_seq-srv_ack 变成巨值，
-       伪造响应再也发不出去（表现为"握手完成但没有 HTTP 请求"）。 */
-    if (has_ack) {
-        uint32_t base = c->srv_isn + 1;
-        if (pack >= base && (uint32_t)(pack - base) < 0x40000000u) {
-            if (pack > c->srv_ack) c->srv_ack = pack;
-        }
-    }
+    /* ---- 客户端 ACK：更新发送窗口 ---- */
+    if (has_ack) c->srv_ack = pack;
 
     LeaveCriticalSection(&g_tcp_cs);
 }
 
-/* 【v2.14.2】处理真实服务器发来的包（入站到热点网卡）。
- *
- * 学习机的 SYN 被 ICS 转发到公网后，真实服务器会回 SYN-ACK。这个 SYN-ACK
- * 沿着物理网卡 → ICS 反向 NAT → 热点虚拟网卡回到学习机，与网卡层伪造的
- * SYN-ACK 抢答。谁先到学习机就由谁接管连接。
- *
- * 这里在抓到真实服务器的 SYN-ACK 时立刻回一个 RST：真实服务器收到 RST
- * 就会放弃这条连接（连接已建立，RST 必定被接受），同时学习机也会作废
- * 真实服务器那条，只保留网卡层伪造的那条。
- *
- * 注意：源/目的 MAC 取自抓到的帧 —— 该帧是服务器 → 学习机，
- * 所以 eth+6（源 MAC）是服务器侧，eth（目的 MAC）是学习机侧。
- */
-static void handle_tcp_inbound(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char *pkt) {
-    const u_char *eth, *ip, *tcp;
-    uint16_t sport, dport;
-    uint8_t flags;
-    int ipihl, tcpdoff, plen, has_syn, has_ack, has_rst, has_fin;
-
-    if (hdr->caplen < 14 + 20) return;
-    eth = pkt;
-    if (((eth[12] << 8) | eth[13]) != 0x0800) return;
-    ip = pkt + 14;
-    ipihl = (ip[0] & 0x0F) * 4;
-    if (ipihl < 20 || ip[9] != 6) return;
-    /* 目的必须是学习机（热点网段），源必须是公网 */
-    {
-        uint32_t dst_net3 = ((uint32_t)ip[16] << 16) | ((uint32_t)ip[17] << 8) | ip[18];
-        if (dst_net3 != g_hotspot_net3) return;
-    }
-    if (!is_public_ip(ip + 12)) return;
-
-    tcp = ip + ipihl;
-    if (ipihl + 20 > (int)hdr->caplen - 14) return;
-    tcpdoff = (tcp[12] >> 4) * 4;
-    if (tcpdoff < 20) return;
-
-    sport = (uint16_t)((tcp[0] << 8) | tcp[1]);
-    dport = (uint16_t)((tcp[2] << 8) | tcp[3]);
-    if (sport != 80) return;               /* 只关心服务器 80 端口的回包 */
-
-    flags = tcp[13];
-    has_syn = flags & 0x02; has_ack = flags & 0x10;
-    has_rst = flags & 0x04; has_fin = flags & 0x01;
-    if (has_rst || has_fin) return;        /* RST/FIN 不用管 */
-
-    /* 真实服务器的 SYN-ACK：回 RST 掐断它 */
-    if (has_syn && has_ack) {
-        /* 【v2.14.8 关键修复】RST 冒充学习机发给服务器：seq 必须取 SYN-ACK 的
-           ACK 字段（= 客户端 ISN+1），才会落在服务器 SYN-RECEIVED 的接收窗口内被接受。
-           v2.14.7 及之前错误地用 pack（= SYN-ACK 的 seq，即服务器 ISN），
-           落在服务器发送序号空间、窗口外，RST 被内核直接丢弃——日志里
-           "已回RST掐断"其实一次都没生效，真实连接一直存活并抢答。 */
-        uint32_t synack_ack = (uint32_t)((tcp[12] << 24) | (tcp[13] << 16) |
-                                        (tcp[14] << 8) | tcp[15]);
-        u_char fake_cli_ip[4], fake_cli_mac[6], fake_gw_mac[6];
-        memcpy(fake_cli_ip, ip + 16, 4);     /* 学习机 IP（SYN-ACK 目的 IP） */
-        memcpy(fake_cli_mac, eth, 6);        /* 学习机 MAC（帧目的 MAC） */
-        memcpy(fake_gw_mac, eth + 6, 6);     /* 服务器侧 MAC（帧源 MAC） */
-        send_rst_to_server(h, fake_cli_ip, dport, ip + 12, sport,
-                           fake_cli_mac, fake_gw_mac, synack_ack);
-        if (!g_quiet) {
-            printf("[TCP代理] 拦截到真实服务器 SYN-ACK %d.%d.%d.%d:%d → 已回RST掐断该连接\n",
-                   ip[12], ip[13], ip[14], ip[15], sport);
-            fflush(stdout);
-        }
-    } else if (!g_quiet && (has_ack || has_syn)) {
-        /* 诊断：抓到了官方服务器方向的其他包，说明入站路径是通的 */
-        printf("[TCP代理] 抓到官方服务器方向报文 %d.%d.%d.%d:%d flags=0x%02x\n",
-               ip[12], ip[13], ip[14], ip[15], sport, flags);
-        fflush(stdout);
-    }
-    (void)plen;
-}
-
-/* 把待发数据追加到 pending（必要时压缩已发部分） */static int pending_append(TcpConn *c, const u_char *data, int len) {
+/* 把待发数据追加到 pending（必要时压缩已发部分） */
+static int pending_append(TcpConn *c, const u_char *data, int len) {
     if (c->pending_off > 0) {
         int remain = c->pending_len - c->pending_off;
         if (remain > 0) memmove(c->pending, c->pending + c->pending_off, (size_t)remain);
@@ -764,8 +587,6 @@ static DWORD WINAPI tcp_pump(LPVOID param) {
                 LeaveCriticalSection(&g_tcp_cs);
                 continue;
             }
-
-            /* 【v2.14.8】SYN 阶段 RST 已在抓包回调里同步发出，不再由 pump 延迟补发。 */
 
             if (c->state == ST_ESTAB || c->state == ST_CLI_FIN) {
                 /* 1) 把客户端请求写给后端 */
@@ -837,21 +658,6 @@ static DWORD WINAPI tcp_pump(LPVOID param) {
                     c->fin_sent = 1;
                     c->state = ST_SERV_FIN;
                 }
-            }
-            /* v2.12.1：伪造 SYN-ACK 偶发丢失时补发，设备不必等重传超时。
-               只补发有限次数，避免设备已离线时日志刷屏。 */
-            if (c->state == ST_SYN_RCV && c->synack_retries < 4 &&
-                (GetTickCount() - c->last_ts) > 700) {
-                uint32_t saved = c->srv_seq;
-                c->srv_seq = c->srv_isn;
-                send_tcp_pkt(c->handle, c, 0x12, NULL, 0);
-                c->srv_seq = saved;
-                c->synack_retries++;
-                c->last_ts = GetTickCount();
-                if (!g_quiet)
-                    printf("[TCP代理] 未收到第三次 ACK，补发 SYN-ACK（第 %d 次）\n",
-                           c->synack_retries);
-                fflush(stdout);
             }
             LeaveCriticalSection(&g_tcp_cs);
         }
@@ -993,10 +799,7 @@ static int process_dns(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char *pkt) {
 /* ---------------- 处理一个包 ---------------- */
 static void process_packet(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char *pkt) {
     if (hdr->caplen < 14) return;
-    if (g_tcp_enabled) {
-        handle_tcp(h, hdr, pkt);              /* v2.7: 先尝试 TCP 透明代理 */
-        handle_tcp_inbound(h, hdr, pkt);      /* v2.14.2: 拦截真实服务器的 SYN-ACK 并回 RST */
-    }
+    if (g_tcp_enabled) handle_tcp(h, hdr, pkt);   /* v2.7: 先尝试 TCP 透明代理 */
     process_dns(h, hdr, pkt);
 }
 
@@ -1049,8 +852,6 @@ static DWORD WINAPI capture_thread(LPVOID param) {
         free(ctx);
         return 0;
     }
-    /* v2.12.1：4MB 内核缓冲，减少热点网卡瞬时流量导致的 ACK/请求丢包 */
-    if (p_setbuff) p_setbuff(handle, 4 * 1024 * 1024);
     dlink = p_datalink(handle);
     if (dlink != 1 && !g_quiet)
         printf("[警告] %s 链路类型 %d（非以太网），可能无法应答\n", ctx->desc, dlink);
@@ -1129,7 +930,7 @@ int main(int argc, char **argv) {
     }
     if (!load_pcap()) { system("pause"); return 1; }
 
-    printf("=== DnsHijack 网卡层劫持引擎 v2.14.8（SYN阶段同步RST修复抢答 / 入站RST序号修正 / keep-alive复用 / 出站阻断） ===\n");
+    printf("=== DnsHijack 网卡层劫持引擎 v2.10.2（修复最小帧长/握手） ===\n");
     printf("DNS 应答 A 记录(热点IP): %s\n", g_hotspot_ip_str);
     printf("DNS 来源过滤: 只劫持 %d.%d.%d.x 网段查询\n",
            (g_hotspot_net3 >> 16) & 0xFF, (g_hotspot_net3 >> 8) & 0xFF, g_hotspot_net3 & 0xFF);
