@@ -32,9 +32,14 @@ public final class DnsHijackManager {
     /** 【v2.6】网卡层发现的学习机 TCP 目标（公网IP:端口），交给 TcpTakeover 接管 80。 */
     private final Consumer<String> tcpTargetSink;
 
-    /** DnsHijack 的连接日志行：[连接] 192.168.137.161 → 39.107.79.193:80 */
+    /**
+     * 【v2.14.6】学习机→公网目标的连接日志。历史上 DnsHijack 输出 {@code [连接]}，
+     * v2.7 起 TCP 代理改输出 {@code [TCP代理] ... → IP:80 已应答SYN-ACK}，
+     * 旧正则只匹配 {@code [连接]}，导致 tcpTargetSink 从未收到任何目标 IP——
+     * TcpTakeover 因此从未被驱动过（路由层接管一直是死代码）。这里两种前缀都匹配。
+     */
     private static final Pattern CONN_LINE = Pattern.compile(
-            "\\[连接\\]\\s+[\\d.]+\\s+→\\s+([\\d.]+):(\\d+)");
+            "\\[(?:连接|TCP代理)\\]\\s+[\\d.]+\\s+→\\s+([\\d.]+):(\\d+)");
     /**
      * 【v2.14.1】TCP 代理日志行：[TCP代理] 192.168.137.103 → 39.107.79.193:80  已应答SYN-ACK...
      * 目标 IP 就是学习机要连的官方服务器地址，用它来动态补防火墙阻断规则。

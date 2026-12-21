@@ -3,7 +3,7 @@
 # 产出：dist/TuwaServer/ 目录（含 exe 启动器 + 内置 JRE + 应用 jar）
 set -e
 
-APP_VERSION="2.14.5"   # 每次发版必须递增，与 MainApp.VERSION 保持一致
+APP_VERSION="2.14.6"   # 每次发版必须递增，与 MainApp.VERSION 保持一致
 
 cd "$(dirname "$0")"
 ROOT=$(pwd)
@@ -311,6 +311,16 @@ v2.7 改用与 DNS 劫持相同的、久经考验的网卡层方案：DnsHijack.
   就用它的队列。SN 识别偏差不再导致设备加载不出资源。
 - 顺带修掉 /book/v1/ 使用说明 404：传书时文件名统一用官方惯例「bookId_时间戳.ext」
   （原名含空格会被学习机截断 URL），服务端 handleOss 增加按书名/前缀的多级回退。
+
+【首次正常、后续官方数据或被截断（v2.14.6）】
+列表接口已稳定返回本地数据，但设备用缓存的官方 IP（如 39.107.79.193:80）
+直连时，TCP 透明代理与真实服务器发生 SYN-ACK 竞态：旧逻辑等收到真实
+SYN-ACK 才回 RST，此时设备可能已接受真实 SYN-ACK 完成握手、序号已滑动，
+固定 seq 的 RST 被忽略，官方数据（flags=0x10/0x18）与本地应答竞争，
+表现为"第一次能拿本地推送，后面变官方或被截断"。
+现在：DnsHijack 在 SYN 阶段就主动向真实服务器发 RST（延迟 12ms 确保
+ICS NAT 映射已建立），从源头阻止它回 SYN-ACK，设备只认本地伪造的应答；
+保留入站 SYN-ACK RST 作为兜底。引擎版本标识升为 v2.14.6。
 
 【下载仍走官方 OSS（v2.14.5）】
 抓包实证：/wms/wait/download 虽然由本机返回，但响应里的 url 只是相对路径

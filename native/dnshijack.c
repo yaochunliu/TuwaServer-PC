@@ -202,6 +202,10 @@ typedef struct {
     int fin_sent;
     int logged_req;         /* v2.10.2：每个连接只打印一次请求行，便于定位 */
     int synack_retries;     /* v2.12.1：伪造 SYN-ACK 丢失时补发次数 */
+    /* 【v2.14.6】SYN 阶段主动向真实服务器发 RST，从源头阻止 SYN-ACK 产生。
+       延迟到 rst_due_ts 再发，确保设备的 SYN 已经过 ICS NAT 出去、NAT 映射已建立。 */
+    int rst_to_server_pending;
+    DWORD rst_due_ts;
     /* 后端 socket -> 127.0.0.1:80 */
     SOCKET backend;
     int backend_eof;
@@ -558,8 +562,16 @@ static void handle_tcp(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char *pkt) {
             send_tcp_pkt(h, c, 0x12, NULL, 0);   /* SYN-ACK, seq=Y */
             c->srv_seq = saved;
         }
-        /* 【v2.14.2】真实服务器的抢答由 handle_tcp_inbound 拦截：
-           抓到它发来的 SYN-ACK 就回 RST 掐断，学习机只认我们伪造的那条。 */
+        /* 【v2.14.6 关键修复】在 SYN 阶段就主动向真实服务器发 RST，
+           从源头阻止它回 SYN-ACK。旧逻辑等到收到 SYN-ACK 才回 RST
+           （handle_tcp_inbound），此时设备可能已接受真实 SYN-ACK 并完成握手，
+           序号滑动后那个固定 seq 的 RST 落在窗口外被忽略，真实服务器继续发
+           官方数据（日志里的 flags=0x10/0x18），与本地伪造应答竞争，表现为
+           "第一次正常、后续官方数据或被截断"。提前 RST 让服务器根本不回
+           SYN-ACK，设备只会看到我们伪造的那一条，握手稳定。
+           由 pump 线程延迟发出，确保 SYN 先经 ICS NAT 出去、映射已建立。 */
+        c->rst_to_server_pending = 1;
+        c->rst_due_ts = GetTickCount() + 12;
         if (!g_quiet)
             printf("[TCP代理] %d.%d.%d.%d → %d.%d.%d.%d:80  已应答SYN-ACK，接管到本地\n",
                    ip[12], ip[13], ip[14], ip[15], ip[16], ip[17], ip[18], ip[19]);
@@ -747,6 +759,21 @@ static DWORD WINAPI tcp_pump(LPVOID param) {
                 tcp_release(c);
                 LeaveCriticalSection(&g_tcp_cs);
                 continue;
+            }
+
+            /* 【v2.14.6】SYN 阶段延迟发 RST 到真实服务器：冒充学习机，
+               seq = 客户端 ISN+1（对 SYN-RECEIVED 的服务器落在接收窗口内，
+               必定被接受）。服务器收到后立即关闭半开连接，不再回 SYN-ACK，
+               设备就只认我们伪造的那条 SYN-ACK，消除竞态。 */
+            if (c->rst_to_server_pending && (int)(GetTickCount() - c->rst_due_ts) >= 0) {
+                send_rst_to_server(c->handle, c->cli_ip, c->cli_port,
+                                   c->srv_ip, c->srv_port,
+                                   c->cli_mac, c->gw_mac, c->cli_isn + 1);
+                c->rst_to_server_pending = 0;
+                if (!g_quiet)
+                    printf("[TCP代理] 已向真实服务器 %d.%d.%d.%d:80 发RST（SYN阶段掐断，防SYN-ACK竞争）\n",
+                           c->srv_ip[0], c->srv_ip[1], c->srv_ip[2], c->srv_ip[3]);
+                fflush(stdout);
             }
 
             if (c->state == ST_ESTAB || c->state == ST_CLI_FIN) {
@@ -1111,7 +1138,7 @@ int main(int argc, char **argv) {
     }
     if (!load_pcap()) { system("pause"); return 1; }
 
-    printf("=== DnsHijack 网卡层劫持引擎 v2.12.1（SYN-ACK 补发 / ACK 兼容 / 抓包缓冲） ===\n");
+    printf("=== DnsHijack 网卡层劫持引擎 v2.14.6（SYN阶段主动RST / SYN-ACK补发 / ACK兼容 / 抓包缓冲） ===\n");
     printf("DNS 应答 A 记录(热点IP): %s\n", g_hotspot_ip_str);
     printf("DNS 来源过滤: 只劫持 %d.%d.%d.x 网段查询\n",
            (g_hotspot_net3 >> 16) & 0xFF, (g_hotspot_net3 >> 8) & 0xFF, g_hotspot_net3 & 0xFF);

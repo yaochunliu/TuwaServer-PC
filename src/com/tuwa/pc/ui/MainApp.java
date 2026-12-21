@@ -57,7 +57,7 @@ import com.tuwa.pc.server.TuwaHttpServer;
  */
 public class MainApp extends Application {
 
-    public static final String VERSION = "2.14.5";
+    public static final String VERSION = "2.14.6";
 
     private File dataDir;
     private File booksDir;
@@ -715,7 +715,7 @@ public class MainApp extends Application {
         log("=== 服务已启动 ===");
         log("HTTP: 0.0.0.0:" + httpPort);
         if (dnsOk) {
-            log("版本: v" + VERSION + "（DNS 劫持 + TCP 透明代理 + 书目管理集成传资源 + 图片解析预览 + 分层新建 HD/TC + 纯文本电子书 + /wms/token 返回本地下载 base）");
+            log("版本: v" + VERSION + "（DNS 劫持 + 路由层确定性接管对标安卓TUN + TCP透明代理兜底 + 书目管理集成传资源 + 图片解析预览 + 分层新建HD/TC + 纯文本电子书 + /wms/token本地base）");
             log("DNS 模式: " + (universal ? "万能劫持（所有域名 → " + p.getHotspotIp() + "）" : "白名单劫持（仅途蛙/NTP 域名）"));
             log("DNS:  " + dnsServer.bindAddresses() + " （UDP）");
             log("DNS:  " + dnsServer.tcpBindAddresses() + " （TCP）");
@@ -729,21 +729,40 @@ public class MainApp extends Application {
         }
         log("书籍目录: " + booksDir.getAbsolutePath());
 
-        // 【v2.7】公网 TCP 接管改由网卡层 DnsHijack.exe 的「TCP 透明代理」完成：
-        // 抓到学习机发往公网 :80 的连接，在网卡层伪造 SYN-ACK/数据应答，源 IP 伪装
-        // 成公网目标 IP，后端桥接到本机 127.0.0.1:80。不再使用 v2.6 的「绑 IP + 弱主机」
-        // 方案——移动热点 ICS NAT 在网卡入口就转走了公网目标包，本机协议栈根本收不到，
-        // 实测无效（日志里公网 IP 一直没转向）。绑定公网 IP 反而可能干扰网卡层应答。
+        // 【v2.14.6】启用对标安卓 TUN 的「路由层确定性接管」：把已知官方 IP 绑到本机
+        // 环回网卡 + 开热点网卡弱主机收发，学习机用缓存 IP 直连时包在路由层被本机协议栈
+        // 接住，交给 0.0.0.0:80 本地服务——不再有真实服务器 SYN-ACK 抢答的竞态。
+        //
+        // 历史：v2.7 曾因"ICS NAT 在网卡入口转走公网包，实测无效"弃用本方案。但排查发现
+        // TcpTakeover 从未真正生效——MainApp 一直用两参 DnsHijackManager 构造
+        // （tcpTargetSink=null），且 CONN_LINE 正则只匹配旧版 [连接]，而 dnshijack.c
+        // 早已改输出 [TCP代理]，双重失配导致它从未被驱动过。v2.14.6 修正正则、接线并
+        // 增加启动预绑定，让它真正跑起来。Npcap TCP 代理保留作兜底（两者后端同为本地 80，
+        // 不会连到官方），双保险。
         if (tcpTakeover != null) { tcpTakeover.stop(); tcpTakeover = null; }
         final String hotspotIp = p.getHotspotIp();
-        log("[TCP代理] 公网 :80 连接由网卡层接管到本机（v2.7），无需绑 IP。");
+        tcpTakeover = new TcpTakeover(hotspotIp, msg -> Platform.runLater(() -> log(msg)));
+        tcpTakeover.start();
+        log("[TCP接管] 路由层确定性接管已启动（对标安卓 TUN，本机即官方 IP）");
 
-        // 【v2.4】服务起来后自动拉起网卡层劫持引擎（DnsHijack.exe，v2.7 含 TCP 代理）。
+        // 【v2.4】服务起来后自动拉起网卡层劫持引擎（DnsHijack.exe，含 TCP 代理）。
         // 顺序很关键：必须先有 HTTP 监听 + 防火墙放行，再开 DnsHijack，学习机
         // 重新联网时的 DNS 查询 / TCP 连接才能被抓到并应答到本地。子进程输出转到此日志区。
+        // 【v2.14.6】三参构造：把 DnsHijack 发现的公网目标 IP 交给 TcpTakeover 动态接管。
         if (dnsHijack != null) dnsHijack.stop(); // 防止重复启动残留
-        dnsHijack = new DnsHijackManager(appDir, msg -> Platform.runLater(() -> log(msg)));
+        final TcpTakeover tk = tcpTakeover;
+        dnsHijack = new DnsHijackManager(appDir, msg -> Platform.runLater(() -> log(msg)),
+                target -> {
+                    int colon = target.lastIndexOf(':');
+                    if (colon > 0) {
+                        try {
+                            tk.offer(target.substring(0, colon), Integer.parseInt(target.substring(colon + 1)));
+                        } catch (NumberFormatException ignored) { }
+                    }
+                });
         dnsHijack.start(hotspotIp);
+        // 预绑定已知官方 IP（对标安卓预置路由），异步执行避免卡 UI。
+        tcpTakeover.prebindKnownIps();
 
         // 统计刷新
         Thread statsThread = new Thread(() -> {

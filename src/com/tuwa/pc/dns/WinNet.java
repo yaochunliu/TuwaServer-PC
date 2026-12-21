@@ -240,6 +240,13 @@ public final class WinNet {
     public static int getLastPreblockedCount() { return lastPreblockedCount; }
 
     /**
+     * 【v2.14.6】已知官方服务器 IP 列表（供路由层接管预绑定）。
+     * 对标安卓 TUN 的"预置路由"：启动时把这些 IP 绑到本机环回网卡，
+     * 学习机直连时包在路由层被本机协议栈接住，不再经 ICS NAT 去公网。
+     */
+    public static String[] getOfficialServerIps() { return OFFICIAL_SERVER_IPS.clone(); }
+
+    /**
      * 【v2.14.2】为某个目标 IP 创建"入站 TCP 80 阻断"规则。
      *
      * <p><b>为什么必须是入站而不是出站</b>：Windows 移动热点的 ICS 转发走内核态 NAT，
