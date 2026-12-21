@@ -3,7 +3,7 @@
 # 产出：dist/TuwaServer/ 目录（含 exe 启动器 + 内置 JRE + 应用 jar）
 set -e
 
-APP_VERSION="2.14.7"   # 每次发版必须递增，与 MainApp.VERSION 保持一致
+APP_VERSION="2.14.8"   # 每次发版必须递增，与 MainApp.VERSION 保持一致
 
 cd "$(dirname "$0")"
 ROOT=$(pwd)
@@ -311,6 +311,18 @@ v2.7 改用与 DNS 劫持相同的、久经考验的网卡层方案：DnsHijack.
   就用它的队列。SN 识别偏差不再导致设备加载不出资源。
 - 顺带修掉 /book/v1/ 使用说明 404：传书时文件名统一用官方惯例「bookId_时间戳.ext」
   （原名含空格会被学习机截断 URL），服务端 handleOss 增加按书名/前缀的多级回退。
+
+【重启后正常、刷新又失败、删除不稳定（v2.14.8）】
+逐连接比对日志确认：出现"SYN阶段RST"的连接 100% 有"转发请求"并返回 [LOCAL] 200，
+缺失该 RST 的连接 100% 无转发请求（设备与真实服务器完成握手）。根因有两个确定性 bug：
+1) 入站 RST 的 seq 错用 SYN-ACK 的 seq（服务器 ISN），应取 ACK 字段（客户端 ISN+1）
+   才能落在服务器接收窗口内——旧 RST 被内核直接丢弃，从没真正掐断过真实连接；
+2) SYN 阶段 RST 设成 pending 交给 pump 延迟 12ms 发，设备若先收到真实 SYN-ACK
+   会回 RST，handle_tcp 的 has_rst 分支立即 tcp_release，pump 再也发不出。
+现在：SYN 回调里同步直接注入 RST（seq=客户端ISN+1），不再依赖 pump 调度；
+入站 RST 序号改用 SYN-ACK 的 ACK 字段；本地 HTTP 服务与 TCP 代理改 keep-alive，
+第一条落到本地的连接被设备连接池持续复用，不再每次刷新都新建连接触发竞态。
+线程池 8→32 支撑长连接，空闲 30s 超时回收。
 
 【二次刷新仍走官方/被截断（v2.14.7）】
 v2.14.6 已确认路由层接管生效（14/14 官方 IP 预绑定、弱主机收发开启），

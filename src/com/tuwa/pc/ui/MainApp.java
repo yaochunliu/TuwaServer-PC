@@ -57,7 +57,7 @@ import com.tuwa.pc.server.TuwaHttpServer;
  */
 public class MainApp extends Application {
 
-    public static final String VERSION = "2.14.7";
+    public static final String VERSION = "2.14.8";
 
     private File dataDir;
     private File booksDir;
@@ -715,7 +715,7 @@ public class MainApp extends Application {
         log("=== 服务已启动 ===");
         log("HTTP: 0.0.0.0:" + httpPort);
         if (dnsOk) {
-            log("版本: v" + VERSION + "（DNS 劫持 + 出站阻断全量本地劫持 + 路由层接管 + 书目管理集成传资源 + 图片解析预览 + 分层新建HD/TC + 纯文本电子书 + /wms/token本地base）");
+            log("版本: v" + VERSION + "（DNS 劫持 + SYN阶段同步RST修复抢答 + 本地连接keep-alive复用 + 出站阻断 + 路由层接管 + 书目管理集成传资源 + 图片解析预览 + 分层新建HD/TC + /wms/token本地base）");
             log("DNS 模式: " + (universal ? "万能劫持（所有域名 → " + p.getHotspotIp() + "）" : "白名单劫持（仅途蛙/NTP 域名）"));
             log("DNS:  " + dnsServer.bindAddresses() + " （UDP）");
             log("DNS:  " + dnsServer.tcpBindAddresses() + " （TCP）");

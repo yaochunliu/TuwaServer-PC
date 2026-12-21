@@ -202,10 +202,6 @@ typedef struct {
     int fin_sent;
     int logged_req;         /* v2.10.2：每个连接只打印一次请求行，便于定位 */
     int synack_retries;     /* v2.12.1：伪造 SYN-ACK 丢失时补发次数 */
-    /* 【v2.14.6】SYN 阶段主动向真实服务器发 RST，从源头阻止 SYN-ACK 产生。
-       延迟到 rst_due_ts 再发，确保设备的 SYN 已经过 ICS NAT 出去、NAT 映射已建立。 */
-    int rst_to_server_pending;
-    DWORD rst_due_ts;
     /* 后端 socket -> 127.0.0.1:80 */
     SOCKET backend;
     int backend_eof;
@@ -562,19 +558,23 @@ static void handle_tcp(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char *pkt) {
             send_tcp_pkt(h, c, 0x12, NULL, 0);   /* SYN-ACK, seq=Y */
             c->srv_seq = saved;
         }
-        /* 【v2.14.6 关键修复】在 SYN 阶段就主动向真实服务器发 RST，
-           从源头阻止它回 SYN-ACK。旧逻辑等到收到 SYN-ACK 才回 RST
-           （handle_tcp_inbound），此时设备可能已接受真实 SYN-ACK 并完成握手，
-           序号滑动后那个固定 seq 的 RST 落在窗口外被忽略，真实服务器继续发
-           官方数据（日志里的 flags=0x10/0x18），与本地伪造应答竞争，表现为
-           "第一次正常、后续官方数据或被截断"。提前 RST 让服务器根本不回
-           SYN-ACK，设备只会看到我们伪造的那一条，握手稳定。
-           由 pump 线程延迟发出，确保 SYN 先经 ICS NAT 出去、映射已建立。 */
-        c->rst_to_server_pending = 1;
-        c->rst_due_ts = GetTickCount() + 12;
-        if (!g_quiet)
+        /* 【v2.14.8 关键修复】在 SYN 阶段同步向真实服务器发 RST，从源头阻止它回 SYN-ACK。
+           v2.14.6/2.14.7 把 RST 设成 pending 交给 pump 线程延迟 12ms 发，
+           但设备若先收到真实 SYN-ACK 会回 RST，handle_tcp 的 has_rst 分支立刻
+           tcp_release(c)，pump 再也来不及发——日志里失败连接（无"转发请求"的）
+           全部是"握手完成后没有 SYN阶段RST"的模式，吻合度 100%。
+           改为在抓包回调里同步直接注入 RST，不再依赖 pump 调度与连接存活。
+           seq = cli_isn+1（客户端 SYN 的下一序号），对 SYN-RECEIVED 的服务器
+           落在接收窗口内，必被接受。 */
+        send_rst_to_server(h, c->cli_ip, c->cli_port,
+                           c->srv_ip, c->srv_port,
+                           c->cli_mac, c->gw_mac, c->cli_isn + 1);
+        if (!g_quiet) {
             printf("[TCP代理] %d.%d.%d.%d → %d.%d.%d.%d:80  已应答SYN-ACK，接管到本地\n",
                    ip[12], ip[13], ip[14], ip[15], ip[16], ip[17], ip[18], ip[19]);
+            printf("[TCP代理] 已向真实服务器 %d.%d.%d.%d:80 发RST（SYN阶段同步，掐断抢答）\n",
+                   ip[16], ip[17], ip[18], ip[19]);
+        }
         fflush(stdout);
         LeaveCriticalSection(&g_tcp_cs);
         return;
@@ -671,7 +671,6 @@ static void handle_tcp_inbound(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char
     const u_char *eth, *ip, *tcp;
     uint16_t sport, dport;
     uint8_t flags;
-    uint32_t pack;
     int ipihl, tcpdoff, plen, has_syn, has_ack, has_rst, has_fin;
 
     if (hdr->caplen < 14 + 20) return;
@@ -700,17 +699,22 @@ static void handle_tcp_inbound(pcap_t *h, const pcap_pkthdr_t *hdr, const u_char
     has_syn = flags & 0x02; has_ack = flags & 0x10;
     has_rst = flags & 0x04; has_fin = flags & 0x01;
     if (has_rst || has_fin) return;        /* RST/FIN 不用管 */
-    pack = (uint32_t)((tcp[8] << 24) | (tcp[9] << 16) | (tcp[10] << 8) | tcp[11]);
 
     /* 真实服务器的 SYN-ACK：回 RST 掐断它 */
     if (has_syn && has_ack) {
-        /* RST 冒充学习机发给服务器：seq 取服务器 ISN+1（ACK 字段里的值） */
+        /* 【v2.14.8 关键修复】RST 冒充学习机发给服务器：seq 必须取 SYN-ACK 的
+           ACK 字段（= 客户端 ISN+1），才会落在服务器 SYN-RECEIVED 的接收窗口内被接受。
+           v2.14.7 及之前错误地用 pack（= SYN-ACK 的 seq，即服务器 ISN），
+           落在服务器发送序号空间、窗口外，RST 被内核直接丢弃——日志里
+           "已回RST掐断"其实一次都没生效，真实连接一直存活并抢答。 */
+        uint32_t synack_ack = (uint32_t)((tcp[12] << 24) | (tcp[13] << 16) |
+                                        (tcp[14] << 8) | tcp[15]);
         u_char fake_cli_ip[4], fake_cli_mac[6], fake_gw_mac[6];
-        memcpy(fake_cli_ip, ip + 16, 4);     /* 学习机 IP */
+        memcpy(fake_cli_ip, ip + 16, 4);     /* 学习机 IP（SYN-ACK 目的 IP） */
         memcpy(fake_cli_mac, eth, 6);        /* 学习机 MAC（帧目的 MAC） */
         memcpy(fake_gw_mac, eth + 6, 6);     /* 服务器侧 MAC（帧源 MAC） */
         send_rst_to_server(h, fake_cli_ip, dport, ip + 12, sport,
-                           fake_cli_mac, fake_gw_mac, pack);
+                           fake_cli_mac, fake_gw_mac, synack_ack);
         if (!g_quiet) {
             printf("[TCP代理] 拦截到真实服务器 SYN-ACK %d.%d.%d.%d:%d → 已回RST掐断该连接\n",
                    ip[12], ip[13], ip[14], ip[15], sport);
@@ -761,20 +765,7 @@ static DWORD WINAPI tcp_pump(LPVOID param) {
                 continue;
             }
 
-            /* 【v2.14.6】SYN 阶段延迟发 RST 到真实服务器：冒充学习机，
-               seq = 客户端 ISN+1（对 SYN-RECEIVED 的服务器落在接收窗口内，
-               必定被接受）。服务器收到后立即关闭半开连接，不再回 SYN-ACK，
-               设备就只认我们伪造的那条 SYN-ACK，消除竞态。 */
-            if (c->rst_to_server_pending && (int)(GetTickCount() - c->rst_due_ts) >= 0) {
-                send_rst_to_server(c->handle, c->cli_ip, c->cli_port,
-                                   c->srv_ip, c->srv_port,
-                                   c->cli_mac, c->gw_mac, c->cli_isn + 1);
-                c->rst_to_server_pending = 0;
-                if (!g_quiet)
-                    printf("[TCP代理] 已向真实服务器 %d.%d.%d.%d:80 发RST（SYN阶段掐断，防SYN-ACK竞争）\n",
-                           c->srv_ip[0], c->srv_ip[1], c->srv_ip[2], c->srv_ip[3]);
-                fflush(stdout);
-            }
+            /* 【v2.14.8】SYN 阶段 RST 已在抓包回调里同步发出，不再由 pump 延迟补发。 */
 
             if (c->state == ST_ESTAB || c->state == ST_CLI_FIN) {
                 /* 1) 把客户端请求写给后端 */
@@ -1138,7 +1129,7 @@ int main(int argc, char **argv) {
     }
     if (!load_pcap()) { system("pause"); return 1; }
 
-    printf("=== DnsHijack 网卡层劫持引擎 v2.14.7（出站阻断全量劫持 / SYN阶段主动RST / SYN-ACK补发 / ACK兼容 / 抓包缓冲） ===\n");
+    printf("=== DnsHijack 网卡层劫持引擎 v2.14.8（SYN阶段同步RST修复抢答 / 入站RST序号修正 / keep-alive复用 / 出站阻断） ===\n");
     printf("DNS 应答 A 记录(热点IP): %s\n", g_hotspot_ip_str);
     printf("DNS 来源过滤: 只劫持 %d.%d.%d.x 网段查询\n",
            (g_hotspot_net3 >> 16) & 0xFF, (g_hotspot_net3 >> 8) & 0xFF, g_hotspot_net3 & 0xFF);
